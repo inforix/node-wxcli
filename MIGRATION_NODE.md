@@ -1,58 +1,37 @@
 # Node CLI 迁移说明（wxcli -> node-wxcli）
 
-## 1. 快速审查结论
+## 当前阶段
 
-- 当前仓库是 **Go CLI** 项目，主入口为 `src/cmd/wxcli/main.go`，命令实现集中在 `src/internal/cmd/`。
-- 现有核心命令能力包含：`auth`、`config`、`draft`、`material`（由 Kong 命令框架解析）。
-- 仓库当前没有 `package.json`，尚未具备 Node CLI 包结构，无法直接 `npm install -g` 或 `npx` 使用。
-- 仓库存在 `bin/wxcli`（本地编译产物，Linux ELF），不适合作为跨平台 npm 包内置可执行文件。
+迁移已进入“阶段2（局部 Node 原生 + Go Core 透传）”：
 
-## 2. 迁移目标
+- 已支持 npm/npx 运行：`node-wxcli`
+- 已保留 Go Core 透传：`node-wxcli core ...` 及未原生命令
+- 已新增 Node 原生命令子集：
+  - `auth set/login/status/clear/keyring`
+  - `config path`
 
-将项目改造成可分发的 Node CLI 包，满足：
+## 阶段2实现要点
 
-1. 支持 `npm install -g` 后直接执行。
-2. 支持 `npx` 直接运行。
-3. 在不重写 Go 业务逻辑前提下，保留核心命令能力（至少可调用现有 Go Core）。
-4. 增加本地验证流程，验证 `--help`、打包与 `npx` 执行。
+1. 命令执行模型
+   - Node 原生命令优先匹配（auth/config 子集）
+   - 其余命令保持透传到 Go Core（`./bin/wxcli` 或 `go run ./src/cmd/wxcli`）
+2. 参数兼容
+   - 原生命令支持 `--json` / `--plain` / `--no-input`
+   - 对 `--base-url` / `--color` / `--verbose` 做“where practical”兼容解析
+3. 存储隔离
+   - Node 模式：用户配置目录 `node-wxcli/config.json` + `node-wxcli/secrets.json`
+   - Go 模式：沿用 `wxcli` 原有配置/密钥机制
+   - 两种模式数据互不覆盖
 
-## 3. 迁移策略
+## 验证清单（阶段2）
 
-采用“**Node 包装层 + Go Core 透传**”方案：
+- `node bin/node-wxcli.js --help`
+- `node bin/node-wxcli.js auth status`
+- `node bin/node-wxcli.js config path`
+- `node bin/node-wxcli.js core --help`
 
-- 新增 Node 可执行入口：`bin/node-wxcli.js`。
-- Node CLI 提供：
-  - `--help`（包装层帮助）
-  - `core` 子命令（显式调用 Go Core）
-  - 默认透传模式（未命中包装层命令时，参数直接转发到 Go Core）
-- Core 执行策略：
-  - 优先执行本地 `./bin/wxcli`（若存在且可执行）
-  - 否则执行 `go run ./src/cmd/wxcli ...`
+## 后续计划（阶段3+）
 
-## 4. 计划修改项
-
-1. 新增 `package.json`
-   - 配置 `bin`、`files`、`engines`、`scripts`
-   - 指定包名与版本
-2. 新增 `bin/node-wxcli.js`
-   - 实现帮助输出
-   - 实现 Go Core 调用与错误提示
-3. 更新 `README.md`
-   - 增加 Node CLI 的安装与运行方式
-4. 执行本地验证
-   - `node bin/node-wxcli.js --help`
-   - `npm pack`
-   - `npx ./<tgz> --help`（或等效）
-
-## 5. 验收标准
-
-- `node bin/node-wxcli.js --help` 返回 0 并展示帮助。
-- `npm pack` 成功生成 `.tgz`。
-- `npx` 运行打包产物并执行 `--help` 成功。
-- 可通过 `node-wxcli core --help`（或默认透传）进入现有 Go 命令体系。
-
-## 6. 已知限制（迁移后仍存在）
-
-- 当前方案在没有本地 `./bin/wxcli` 时依赖本机安装 Go（调用 `go run`）。
-- npm 包内不包含跨平台预编译二进制；首次执行 Go Core 可能触发编译耗时。
-- 该阶段以“可调用/可分发”为优先，未引入完整 Node 原生命令重写。
+1. 将 `draft` 命令迁移为 Node 原生实现。
+2. 将 `material` 命令迁移为 Node 原生实现。
+3. 增加 Node/Go 行为对照测试，覆盖输出与错误码兼容性。

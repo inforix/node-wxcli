@@ -13,9 +13,18 @@ Weixin CLI for subscription accounts. Manages auth, access_token caching, and dr
 
 ## Install
 
-### npm / npx (Node CLI 包装层)
+### npm / npx (Node CLI)
 
-Requires Go 1.24+ at runtime when no local `./bin/wxcli` is available (the Node CLI forwards to Go core commands).
+`node-wxcli` has stage-2 Node-native parity for:
+
+- `auth set`
+- `auth login`
+- `auth status`
+- `auth clear`
+- `auth keyring`
+- `config path`
+
+All other commands are forwarded to the Go core CLI. If no local `./bin/wxcli` exists, Go 1.24+ is required at runtime (`go run ./src/cmd/wxcli ...` fallback).
 
 ```bash
 # Global install
@@ -26,12 +35,16 @@ node-wxcli --help
 npx --yes node-wxcli --help
 ```
 
-Core command passthrough examples:
+Examples:
 
 ```bash
 node-wxcli auth status --json
+node-wxcli config path
+node-wxcli core auth status --json
 node-wxcli core --help
 ```
+
+Node mode stores local data under the user config directory (`node-wxcli/config.json` and `node-wxcli/secrets.json`), which is intentionally separate from Go CLI storage (`wxcli/...`). Set `NODE_WXCLI_CONFIG_DIR` to override the Node-mode directory.
 
 ### macOS (Homebrew Cask)
 
@@ -62,8 +75,11 @@ go build -o bin/wxcli ./src/cmd/wxcli
 
 AppID is stored in config.json. On macOS/Windows, AppSecret/access_token are stored in the keyring; on Linux they are stored in config.json.
 
+For Node mode (`node-wxcli` native commands), config and secrets are stored in a separate `node-wxcli` directory.
+
 ```bash
 wxcli config path
+node-wxcli config path
 ```
 
 ## Auth
@@ -72,12 +88,14 @@ Set AppID/AppSecret:
 
 ```bash
 wxcli auth set --appid YOUR_APPID --appsecret YOUR_SECRET
+node-wxcli auth set --appid YOUR_APPID --appsecret YOUR_SECRET
 ```
 
 Interactive login:
 
 ```bash
 wxcli auth login
+node-wxcli auth login
 ```
 
 Check status:
@@ -86,12 +104,14 @@ Check status:
 wxcli auth status
 wxcli auth status --json
 wxcli auth status --plain
+node-wxcli auth status --json
 ```
 
 Clear secrets:
 
 ```bash
 wxcli auth clear
+node-wxcli auth clear
 ```
 
 Keyring backend (macOS/Windows):
@@ -101,6 +121,8 @@ wxcli auth keyring
 wxcli auth keyring auto
 wxcli auth keyring keychain
 wxcli auth keyring file
+node-wxcli auth keyring
+node-wxcli auth keyring file
 ```
 
 ## Draftbox
@@ -220,9 +242,11 @@ CGO_ENABLED=0 go test ./...
 - On macOS/Windows, AppSecret/access_token are stored in the keyring, not config.json
 - On Linux, AppSecret/access_token are stored in config.json (0600)
 - Keyring backend can be configured via `wxcli auth keyring` or env vars on macOS/Windows
+- Node mode (`node-wxcli` native auth/config) stores secrets in `node-wxcli/secrets.json` (0600), separate from Go mode
 - Error output redacts `secret=` and `access_token=` query params
 
-## Environment Variables (macOS/Windows)
+## Environment Variables
 
 - `WXCLI_KEYRING_BACKEND`: `auto|keychain|file`
 - `WXCLI_KEYRING_PASSWORD`: password for file backend (non‑interactive)
+- `NODE_WXCLI_CONFIG_DIR`: override Node mode config directory (`node-wxcli`)
