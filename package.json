@@ -1,0 +1,34 @@
+{
+  "name": "node-wxcli",
+  "version": "0.1.0",
+  "description": "Node CLI wrapper for wxcli Go core commands.",
+  "bin": {
+    "node-wxcli": "./bin/node-wxcli.js"
+  },
+  "files": [
+    "bin/node-wxcli.js",
+    "src/**",
+    "mdinline/**",
+    "assets/**",
+    "go.mod",
+    "go.sum",
+    "README.md",
+    "MIGRATION_NODE.md"
+  ],
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "scripts": {
+    "help": "node bin/node-wxcli.js --help",
+    "verify:help": "node bin/node-wxcli.js --help",
+    "verify:pack": "npm pack",
+    "verify": "npm run verify:help && npm run verify:pack"
+  },
+  "keywords": [
+    "weixin",
+    "wxcli",
+    "cli",
+    "node"
+  ],
+  "license": "UNLICENSED"
+}

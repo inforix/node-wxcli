@@ -13,6 +13,26 @@ Weixin CLI for subscription accounts. Manages auth, access_token caching, and dr
 
 ## Install
 
+### npm / npx (Node CLI 包装层)
+
+Requires Go 1.24+ at runtime when no local `./bin/wxcli` is available (the Node CLI forwards to Go core commands).
+
+```bash
+# Global install
+npm install -g node-wxcli
+node-wxcli --help
+
+# Execute with npx
+npx --yes node-wxcli --help
+```
+
+Core command passthrough examples:
+
+```bash
+node-wxcli auth status --json
+node-wxcli core --help
+```
+
 ### macOS (Homebrew Cask)
 
 ```bash

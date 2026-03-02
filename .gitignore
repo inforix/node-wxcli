@@ -1,3 +1,5 @@
 .sisyphus/
-bin/
+bin/*
+!bin/node-wxcli.js
 dist/
+*.tgz
