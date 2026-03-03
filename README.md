@@ -21,7 +21,7 @@ Weixin CLI for subscription accounts. Manages auth, access_token caching, and dr
 | --- | --- | --- |
 | `auth` | Node-native (`set/login/status/clear/keyring`) | Uses Node-mode `config.json` + `secrets.json` |
 | `config` | Node-native (`path`) | Uses Node-mode storage |
-| `draft` | Node-native (`add/get/list/delete`) | Uses Node token refresh + Weixin API calls |
+| `draft` | Node-native (`add/get/list/delete`) | Uses Node token refresh + Weixin API calls; markdown/css rendering is pure JS (no Go helper) |
 | `material` | Node-native (`get/list/delete/count/upload/add-news/update-news`) | Includes JSON/plain/human output parity |
 | Other / future commands | Go core fallback (`node-wxcli core ...`) | Uses `./bin/wxcli` or `go run ./src/cmd/wxcli` |
 
@@ -139,6 +139,8 @@ wxcli draft add --title "Hello" --content "<p>Hi</p>" --thumb-media-id MEDIA_ID
 Optional: comments are enabled by default. Disable with `--need-open-comment 0` (alias `--need_open_comment`). Require fans-only comments with `--only-fans-can-comment 1` (alias `--only_fans_can_comment`).
 Optional: set article author with `--author "Your Name"`.
 
+For `node-wxcli draft add --format markdown [--css-path ...]`, markdown rendering and CSS inlining run in pure JavaScript. This path no longer executes `go run` helper binaries.
+
 Read HTML content from stdin:
 
 ```bash
@@ -237,6 +239,11 @@ wxcli --base-url http://127.0.0.1:9000 draft list --json
 ## Tests
 
 ```bash
+# Node-only validations (no Go helper dependency for markdown/css draft rendering)
+npm run test:node
+npm run verify:node
+
+# Go suite (for Go core)
 CGO_ENABLED=0 go test ./...
 ```
 

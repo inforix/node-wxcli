@@ -35,13 +35,38 @@
 - `node bin/node-wxcli.js material --help`
 - `node bin/node-wxcli.js auth status`
 - `node bin/node-wxcli.js config path`
+- `npm run test:node`
+- `npm run verify:node`
 - 参数/错误流校验：
   - `draft list --count 0`
   - `material upload --type video --file ...`
   - `draft add --format bad`
 - `node bin/node-wxcli.js core ...`（强制 Go 模式）
 
-## 剩余差距（阶段2收尾）
-1. `draft add` 在 `--format markdown` / `--css-path` 场景下，当前 Node 渲染链路为简化实现，尚未与 Go 版 `mdinline + markup` 完全字节级一致。
-2. 尚未补齐自动化 parity 测试矩阵（Node native vs Go core 对照，含 mock API/重试路径）。
-3. 真实微信 API 联调验证（含二进制 material 回包）需在可联网环境补跑。
+## 本次收敛：`draft add` markdown/css 渲染
+
+### Before
+- Node 曾引入 helper 模式：`draft add --format markdown` 通过 `go run ./src/cmd/markdown_render` 走 Go 渲染助手。
+- helper 模式依赖本地 Go 运行时与 helper 源码存在，环境耦合高。
+- helper 相关 parity 测试也绑定 Go 测试链路。
+
+### After
+- `draft add --format markdown` 改为 **纯 JS 渲染管线**（不再调用 Go helper，不依赖 `go run`）：
+  - Markdown 预处理（去 front matter/作者行/H1）
+  - JS Markdown 渲染
+  - JS CSS 解析 + 选择器匹配 + inline style 级联
+  - 标题 H1 剔除 + 列表收敛 + 换行清理 + style entity 反转义
+- `--css-path` 在 Node 侧直接执行 CSS 内联（不再输出 `<style>...</style>` 前缀）。
+- helper 模式产物已移除：
+  - `src/cmd/markdown_render/main.go`
+  - `src/cmd/markdown_render/main_test.go`
+  - `src/internal/cmd/node_draft_markdown_parity_test.go`
+- 新增 Node-only 渲染测试：`test/draft-markdown-render.test.js`
+  - 使用 `node:test` + `vm` 直接加载 `bin/node-wxcli.js` 渲染函数
+  - 验证 `draft add --format markdown --css-path` 关键渲染行为（CSS 内联、标题剔除、代码换行 `<br/>`）
+
+### Residual differences
+1. 纯 JS CSS 解析器当前覆盖常见 selector/声明；未覆盖伪类、兄弟选择器等完整 CSS 语法。
+2. Markdown 渲染仍为项目内简化实现，不是完整 GFM 字节级等价实现。
+3. 尚未补齐完整自动化 parity 矩阵（Node native vs Go core，覆盖更多 draft/material 分支与重试路径）。
+4. 真实微信 API 联调验证（含二进制 material 回包）仍需在可联网环境补跑。

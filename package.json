@@ -20,9 +20,11 @@
   },
   "scripts": {
     "help": "node bin/node-wxcli.js --help",
+    "test:node": "node --test test/*.test.js",
     "verify:help": "node bin/node-wxcli.js --help",
     "verify:pack": "npm pack",
-    "verify": "npm run verify:help && npm run verify:pack"
+    "verify:node": "npm run verify:help && npm run test:node && npm run verify:pack",
+    "verify": "npm run verify:node"
   },
   "keywords": [
     "weixin",

@@ -23,6 +23,44 @@ const TOKEN_REFRESH_SKEW_MS = 5 * 60 * 1000;
 const RETRY_BASE_DELAY_MS = 500;
 const MAX_RETRIES_429 = 3;
 const MAX_RETRIES_5XX = 2;
+const INLINE_STYLE_MAX_SPECIFICITY = [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
+const VOID_HTML_TAGS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr'
+]);
+const INHERITABLE_STYLE_PROPERTIES = new Set([
+  'color',
+  'direction',
+  'font',
+  'font-family',
+  'font-size',
+  'font-style',
+  'font-stretch',
+  'font-variant',
+  'font-weight',
+  'letter-spacing',
+  'line-height',
+  'text-align',
+  'text-indent',
+  'text-transform',
+  'visibility',
+  'white-space',
+  'word-spacing'
+]);
+
+let goRuntimeAvailableCache = null;
 
 class CliError extends Error {
   constructor(code, message) {
@@ -214,7 +252,10 @@ function printDraftAddHelp() {
     '  --need_open_comment 0|1           Alias of --need-open-comment',
     '  --only-fans-can-comment 0|1       Only fans can comment (default: 0)',
     '  --only_fans_can_comment 0|1       Alias of --only-fans-can-comment',
-    '  --thumb-media-id STRING           Thumb media ID'
+    '  --thumb-media-id STRING           Thumb media ID',
+    '',
+    'Notes:',
+    '  - markdown + css rendering in this command is pure JavaScript (no Go helper).'
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
 }
@@ -528,13 +569,8 @@ async function runDraftAdd(argv, flags) {
   let rendered = content;
   if (format === 'markdown') {
     const normalized = preprocessMarkdownContent(content);
-    rendered = renderMarkdownToHTML(normalized);
-    if (parsed.cssPath) {
-      const cssText = readTextFile(parsed.cssPath, '--css-path');
-      rendered = inlineCSS(rendered, cssText);
-    }
-    rendered = stripTitleHeadingHTML(rendered, parsed.title);
-    rendered = finalizeMarkdownHTML(rendered);
+    const cssText = parsed.cssPath ? readTextFile(parsed.cssPath, '--css-path') : '';
+    rendered = renderMarkdownWithParity(normalized, cssText, parsed.title);
   } else if (parsed.cssPath) {
     const cssText = readTextFile(parsed.cssPath, '--css-path');
     rendered = inlineCSS(rendered, cssText);
@@ -2207,11 +2243,26 @@ function renderInlineMarkdown(text) {
   return out;
 }
 
-function inlineCSS(html, css) {
+function renderMarkdownWithParity(markdown, css, title) {
+  let rendered = renderMarkdownToHTML(markdown);
+  if (css && css.trim()) {
+    rendered = inlineCSS(rendered, css, 'screen');
+  }
+  rendered = stripTitleHeadingHTML(rendered, title);
+  return finalizeMarkdownHTML(rendered);
+}
+
+function inlineCSS(html, css, media = 'screen') {
   if (!css || !css.trim()) {
     return html;
   }
-  return `<style>${css}</style>${html}`.trim();
+  const rules = parseCSSRules(css);
+  if (rules.length === 0) {
+    return html;
+  }
+  const tree = parseHTMLFragment(html);
+  applyInlineStyles(tree, rules, media);
+  return serializeHTMLFragment(tree).trim();
 }
 
 function stripTitleHeadingHTML(html, title) {
@@ -2237,15 +2288,1099 @@ function finalizeMarkdownHTML(html) {
   if (!html) {
     return '';
   }
-  let out = String(html);
-  out = out.replace(/\n+/g, '');
-  out = out
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
+  let out = String(html).trim();
+  out = tightenListParagraphs(out);
+  out = removeListBreaks(out);
+  out = stripNewlinesFromHTML(out);
+  out = unescapeStyleEntities(out);
   return out.trim();
+}
+
+function parseCSSRules(input) {
+  const source = stripCSSComments(String(input || ''));
+  const rules = [];
+  let order = 0;
+
+  const parseBlock = (blockSource, media) => {
+    let idx = 0;
+    while (idx < blockSource.length) {
+      idx = skipWhitespace(blockSource, idx);
+      if (idx >= blockSource.length) {
+        break;
+      }
+
+      if (blockSource.startsWith('@media', idx)) {
+        const mediaHeadStart = idx + '@media'.length;
+        const openBrace = findNextBlockStart(blockSource, mediaHeadStart);
+        if (openBrace < 0) {
+          break;
+        }
+        const extracted = extractCSSBlock(blockSource, openBrace);
+        if (!extracted) {
+          break;
+        }
+        const mediaCondition = blockSource.slice(mediaHeadStart, openBrace).trim();
+        const nestedMedia = parseMediaTypes(mediaCondition) || media;
+        parseBlock(extracted.content, nestedMedia);
+        idx = extracted.nextIndex;
+        continue;
+      }
+
+      if (blockSource[idx] === '@') {
+        idx = skipAtRule(blockSource, idx);
+        continue;
+      }
+
+      const openBrace = findNextBlockStart(blockSource, idx);
+      if (openBrace < 0) {
+        break;
+      }
+      const selectorSource = blockSource.slice(idx, openBrace).trim();
+      const extracted = extractCSSBlock(blockSource, openBrace);
+      if (!extracted) {
+        break;
+      }
+      const declarations = parseCSSDeclarations(extracted.content);
+      if (Object.keys(declarations).length > 0) {
+        for (const selectorText of splitCSSSelectors(selectorSource)) {
+          const selector = parseSelector(selectorText);
+          if (!selector) {
+            continue;
+          }
+          rules.push({
+            selector,
+            declarations: { ...declarations },
+            specificity: selector.specificity,
+            order,
+            media
+          });
+          order += 1;
+        }
+      }
+      idx = extracted.nextIndex;
+    }
+  };
+
+  parseBlock(source, '');
+  return rules;
+}
+
+function stripCSSComments(input) {
+  return input.replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+function skipWhitespace(input, start) {
+  let idx = start;
+  while (idx < input.length && /\s/.test(input[idx])) {
+    idx += 1;
+  }
+  return idx;
+}
+
+function findNextBlockStart(input, start) {
+  let quote = '';
+  let bracketDepth = 0;
+  let parenDepth = 0;
+
+  for (let idx = start; idx < input.length; idx += 1) {
+    const ch = input[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      continue;
+    }
+    if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (ch === '{' && bracketDepth === 0 && parenDepth === 0) {
+      return idx;
+    }
+  }
+
+  return -1;
+}
+
+function extractCSSBlock(input, openBraceIndex) {
+  if (openBraceIndex < 0 || openBraceIndex >= input.length || input[openBraceIndex] !== '{') {
+    return null;
+  }
+
+  let depth = 0;
+  let quote = '';
+  for (let idx = openBraceIndex; idx < input.length; idx += 1) {
+    const ch = input[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+      continue;
+    }
+    if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return {
+          content: input.slice(openBraceIndex + 1, idx),
+          nextIndex: idx + 1
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+function findNextTokenOutside(input, start, target) {
+  let quote = '';
+  let bracketDepth = 0;
+  let parenDepth = 0;
+
+  for (let idx = start; idx < input.length; idx += 1) {
+    const ch = input[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      continue;
+    }
+    if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (bracketDepth === 0 && parenDepth === 0 && ch === target) {
+      return idx;
+    }
+  }
+
+  return -1;
+}
+
+function skipAtRule(input, start) {
+  const nextSemicolon = findNextTokenOutside(input, start, ';');
+  const nextBlock = findNextBlockStart(input, start);
+
+  if (nextSemicolon >= 0 && (nextBlock < 0 || nextSemicolon < nextBlock)) {
+    return nextSemicolon + 1;
+  }
+  if (nextBlock >= 0) {
+    const extracted = extractCSSBlock(input, nextBlock);
+    if (extracted) {
+      return extracted.nextIndex;
+    }
+  }
+  return input.length;
+}
+
+function splitCSSSelectors(input) {
+  const selectors = [];
+  let quote = '';
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let start = 0;
+
+  for (let idx = 0; idx < input.length; idx += 1) {
+    const ch = input[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      continue;
+    }
+    if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (ch === ',' && bracketDepth === 0 && parenDepth === 0) {
+      const candidate = input.slice(start, idx).trim();
+      if (candidate) {
+        selectors.push(candidate);
+      }
+      start = idx + 1;
+    }
+  }
+
+  const tail = input.slice(start).trim();
+  if (tail) {
+    selectors.push(tail);
+  }
+
+  return selectors;
+}
+
+function parseCSSDeclarations(input) {
+  const out = {};
+  let idx = 0;
+
+  while (idx < input.length) {
+    idx = skipWhitespace(input, idx);
+    if (idx >= input.length) {
+      break;
+    }
+
+    const colon = findDeclarationColon(input, idx);
+    if (colon < 0) {
+      break;
+    }
+    const property = input.slice(idx, colon).trim().toLowerCase();
+    idx = colon + 1;
+    const end = findDeclarationEnd(input, idx);
+    const value = normalizeCSSValue(input.slice(idx, end).trim());
+    idx = end + (end < input.length && input[end] === ';' ? 1 : 0);
+    if (!property || !value) {
+      continue;
+    }
+    out[property] = value;
+  }
+
+  return out;
+}
+
+function findDeclarationColon(input, start) {
+  let quote = '';
+  let parenDepth = 0;
+
+  for (let idx = start; idx < input.length; idx += 1) {
+    const ch = input[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (ch === ':' && parenDepth === 0) {
+      return idx;
+    }
+    if (ch === ';' && parenDepth === 0) {
+      return -1;
+    }
+  }
+
+  return -1;
+}
+
+function findDeclarationEnd(input, start) {
+  let quote = '';
+  let parenDepth = 0;
+
+  for (let idx = start; idx < input.length; idx += 1) {
+    const ch = input[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (ch === ';' && parenDepth === 0) {
+      return idx;
+    }
+  }
+
+  return input.length;
+}
+
+function normalizeCSSValue(value) {
+  if (!value) {
+    return '';
+  }
+  return value.replace(/"/g, "'").trim();
+}
+
+function parseMediaTypes(input) {
+  const matches = String(input || '').toLowerCase().match(/[a-z]+/g) || [];
+  const seen = new Set();
+  for (const token of matches) {
+    if (token === 'all' || token === 'screen' || token === 'print') {
+      seen.add(token);
+    }
+  }
+  if (seen.has('all')) {
+    return 'all';
+  }
+  const out = [];
+  if (seen.has('screen')) {
+    out.push('screen');
+  }
+  if (seen.has('print')) {
+    out.push('print');
+  }
+  return out.join(',');
+}
+
+function mediaMatches(ruleMedia, requested) {
+  const normalizedRule = String(ruleMedia || '').trim().toLowerCase();
+  if (!normalizedRule || normalizedRule === 'all') {
+    return true;
+  }
+  const normalizedRequested = String(requested || '').trim().toLowerCase();
+  if (!normalizedRequested) {
+    return false;
+  }
+  return normalizedRule
+    .split(/[,\s]+/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .includes(normalizedRequested);
+}
+
+function parseSelector(selectorText) {
+  const trimmed = String(selectorText || '').trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.includes('+') || trimmed.includes('~')) {
+    return null;
+  }
+
+  const normalized = trimmed.replace(/\s*>\s*/g, ' > ');
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return null;
+  }
+
+  const segments = [];
+  const combinators = [null];
+  let pendingCombinator = ' ';
+  let expectSegment = true;
+
+  for (const token of tokens) {
+    if (token === '>') {
+      if (expectSegment || segments.length === 0) {
+        return null;
+      }
+      pendingCombinator = '>';
+      expectSegment = true;
+      continue;
+    }
+    const segment = parseSimpleSelector(token);
+    if (!segment) {
+      return null;
+    }
+    segments.push(segment);
+    if (segments.length > 1) {
+      combinators[segments.length - 1] = pendingCombinator;
+    }
+    pendingCombinator = ' ';
+    expectSegment = false;
+  }
+
+  if (expectSegment) {
+    return null;
+  }
+
+  const specificity = [0, 0, 0];
+  for (const segment of segments) {
+    specificity[0] += segment.specificity[0];
+    specificity[1] += segment.specificity[1];
+    specificity[2] += segment.specificity[2];
+  }
+
+  return {
+    segments,
+    combinators,
+    specificity
+  };
+}
+
+function parseSimpleSelector(token) {
+  const text = String(token || '').trim();
+  if (!text) {
+    return null;
+  }
+
+  let idx = 0;
+  let tag = '*';
+  const ids = [];
+  const classes = [];
+  const attrs = [];
+
+  if (text[idx] === '*') {
+    idx += 1;
+  } else {
+    const tagName = readSelectorIdentifier(text, idx);
+    if (tagName) {
+      tag = tagName.toLowerCase();
+      idx += tagName.length;
+    }
+  }
+
+  while (idx < text.length) {
+    const ch = text[idx];
+    if (ch === '#') {
+      const ident = readSelectorIdentifier(text, idx + 1);
+      if (!ident) {
+        return null;
+      }
+      ids.push(ident);
+      idx += ident.length + 1;
+      continue;
+    }
+    if (ch === '.') {
+      const ident = readSelectorIdentifier(text, idx + 1);
+      if (!ident) {
+        return null;
+      }
+      classes.push(ident);
+      idx += ident.length + 1;
+      continue;
+    }
+    if (ch === '[') {
+      const end = findAttributeSelectorEnd(text, idx + 1);
+      if (end < 0) {
+        return null;
+      }
+      const parsedAttr = parseAttributeSelector(text.slice(idx + 1, end));
+      if (!parsedAttr) {
+        return null;
+      }
+      attrs.push(parsedAttr);
+      idx = end + 1;
+      continue;
+    }
+    if (ch === ':') {
+      return null;
+    }
+    return null;
+  }
+
+  return {
+    tag,
+    ids,
+    classes,
+    attrs,
+    specificity: [ids.length, classes.length + attrs.length, tag === '*' ? 0 : 1]
+  };
+}
+
+function readSelectorIdentifier(input, start) {
+  let idx = start;
+  while (idx < input.length && /[A-Za-z0-9_-]/.test(input[idx])) {
+    idx += 1;
+  }
+  if (idx === start) {
+    return '';
+  }
+  return input.slice(start, idx);
+}
+
+function findAttributeSelectorEnd(input, start) {
+  let quote = '';
+  for (let idx = start; idx < input.length; idx += 1) {
+    const ch = input[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ']') {
+      return idx;
+    }
+  }
+  return -1;
+}
+
+function parseAttributeSelector(content) {
+  const text = String(content || '').trim();
+  if (!text) {
+    return null;
+  }
+  const match = text.match(/^([^\s~|^$*!=]+)\s*(?:=\s*(.+))?$/);
+  if (!match) {
+    return null;
+  }
+  const name = match[1].trim().toLowerCase();
+  if (!name) {
+    return null;
+  }
+  if (typeof match[2] === 'undefined') {
+    return { name, value: null };
+  }
+  let value = match[2].trim();
+  if (
+    (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+    (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+  ) {
+    value = value.slice(1, -1);
+  }
+  return { name, value };
+}
+
+function parseHTMLFragment(html) {
+  const source = String(html || '');
+  const root = { type: 'root', children: [] };
+  const stack = [root];
+  const tokenPattern = /<!--[\s\S]*?-->|<![^>]*>|<\/?[A-Za-z][^>]*>|[^<]+|</g;
+  let match;
+
+  while ((match = tokenPattern.exec(source)) !== null) {
+    const token = match[0];
+    const parent = stack[stack.length - 1];
+    if (token === '<') {
+      parent.children.push({ type: 'text', content: '<', parent });
+      continue;
+    }
+    if (token.startsWith('<!--') || token.startsWith('<!')) {
+      parent.children.push({ type: 'raw', content: token, parent });
+      continue;
+    }
+    if (token.startsWith('</')) {
+      const closeName = token.slice(2, -1).trim().toLowerCase();
+      if (!closeName) {
+        continue;
+      }
+      for (let idx = stack.length - 1; idx >= 1; idx -= 1) {
+        const node = stack[idx];
+        if (node.type === 'element' && node.tagName === closeName) {
+          stack.length = idx;
+          break;
+        }
+      }
+      continue;
+    }
+    if (token.startsWith('<')) {
+      const selfClosing = /\/>\s*$/.test(token);
+      const inner = token.slice(1, token.length - (selfClosing ? 2 : 1)).trim();
+      if (!inner) {
+        continue;
+      }
+      const nameMatch = inner.match(/^([^\s/>]+)/);
+      if (!nameMatch) {
+        continue;
+      }
+      const tagName = nameMatch[1].toLowerCase();
+      const attrSource = inner.slice(nameMatch[1].length).trim();
+      const node = {
+        type: 'element',
+        tagName,
+        attrs: parseTagAttributes(attrSource),
+        children: [],
+        parent
+      };
+      parent.children.push(node);
+      if (!selfClosing && !VOID_HTML_TAGS.has(tagName)) {
+        stack.push(node);
+      }
+      continue;
+    }
+    parent.children.push({ type: 'text', content: token, parent });
+  }
+
+  return root;
+}
+
+function parseTagAttributes(input) {
+  const attrs = {};
+  const pattern = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  while ((match = pattern.exec(input)) !== null) {
+    const name = match[1].toLowerCase();
+    const value = typeof match[2] === 'string' ? match[2] : typeof match[3] === 'string' ? match[3] : match[4];
+    attrs[name] = typeof value === 'string' ? value : '';
+  }
+  return attrs;
+}
+
+function applyInlineStyles(root, rules, media) {
+  const elements = [];
+  walkElementNodes(root, (node) => {
+    elements.push(node);
+  });
+
+  for (const element of elements) {
+    const styles = {};
+    for (const rule of rules) {
+      if (!mediaMatches(rule.media, media)) {
+        continue;
+      }
+      if (!matchesSelector(element, rule.selector)) {
+        continue;
+      }
+      applyStyleDeclarations(styles, rule.declarations, rule.specificity, rule.order);
+    }
+
+    const inline = element.attrs.style;
+    if (inline && inline.trim()) {
+      applyStyleDeclarations(styles, parseCSSDeclarations(inline), INLINE_STYLE_MAX_SPECIFICITY, Number.MAX_SAFE_INTEGER);
+    }
+
+    const formatted = formatStyleDeclarations(styles);
+    if (formatted) {
+      element.attrs.style = formatted;
+    } else {
+      delete element.attrs.style;
+    }
+  }
+}
+
+function walkElementNodes(node, visitor) {
+  if (!node || !Array.isArray(node.children)) {
+    return;
+  }
+  for (const child of node.children) {
+    if (child.type === 'element') {
+      visitor(child);
+      walkElementNodes(child, visitor);
+    }
+  }
+}
+
+function matchesSelector(node, selector) {
+  if (!node || node.type !== 'element' || !selector || selector.segments.length === 0) {
+    return false;
+  }
+
+  const { segments, combinators } = selector;
+  let current = node;
+  let idx = segments.length - 1;
+
+  if (!matchesSimpleSelector(current, segments[idx])) {
+    return false;
+  }
+
+  while (idx > 0) {
+    const combinator = combinators[idx] || ' ';
+    const target = segments[idx - 1];
+
+    if (combinator === '>') {
+      current = parentElement(current);
+      if (!current || !matchesSimpleSelector(current, target)) {
+        return false;
+      }
+      idx -= 1;
+      continue;
+    }
+
+    let probe = parentElement(current);
+    let found = false;
+    while (probe) {
+      if (matchesSimpleSelector(probe, target)) {
+        found = true;
+        current = probe;
+        break;
+      }
+      probe = parentElement(probe);
+    }
+    if (!found) {
+      return false;
+    }
+    idx -= 1;
+  }
+
+  return true;
+}
+
+function parentElement(node) {
+  let parent = node ? node.parent : null;
+  while (parent) {
+    if (parent.type === 'element') {
+      return parent;
+    }
+    parent = parent.parent;
+  }
+  return null;
+}
+
+function matchesSimpleSelector(node, simple) {
+  if (!node || node.type !== 'element' || !simple) {
+    return false;
+  }
+  if (simple.tag !== '*' && node.tagName !== simple.tag) {
+    return false;
+  }
+
+  const nodeId = String(node.attrs.id || '');
+  for (const id of simple.ids) {
+    if (nodeId !== id) {
+      return false;
+    }
+  }
+
+  const classSet = new Set(String(node.attrs.class || '').split(/\s+/).filter(Boolean));
+  for (const className of simple.classes) {
+    if (!classSet.has(className)) {
+      return false;
+    }
+  }
+
+  for (const attr of simple.attrs) {
+    if (!(attr.name in node.attrs)) {
+      return false;
+    }
+    if (attr.value !== null && String(node.attrs[attr.name]) !== attr.value) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function applyStyleDeclarations(target, declarations, specificity, order) {
+  for (const [property, rawValue] of Object.entries(declarations)) {
+    const prop = property.trim().toLowerCase();
+    const value = String(rawValue || '').trim();
+    if (!prop || !value) {
+      continue;
+    }
+    const existing = target[prop];
+    if (!existing) {
+      target[prop] = { value, specificity, order };
+      continue;
+    }
+    if (shouldOverrideStyle(existing, specificity, order)) {
+      target[prop] = { value, specificity, order };
+    }
+  }
+}
+
+function shouldOverrideStyle(existing, specificity, order) {
+  const cmp = compareSpecificity(specificity, existing.specificity);
+  if (cmp > 0) {
+    return true;
+  }
+  if (cmp < 0) {
+    return false;
+  }
+  return order >= existing.order;
+}
+
+function compareSpecificity(left, right) {
+  if (left[0] !== right[0]) {
+    return left[0] > right[0] ? 1 : -1;
+  }
+  if (left[1] !== right[1]) {
+    return left[1] > right[1] ? 1 : -1;
+  }
+  if (left[2] !== right[2]) {
+    return left[2] > right[2] ? 1 : -1;
+  }
+  return 0;
+}
+
+function formatStyleDeclarations(styles) {
+  const keys = Object.keys(styles).sort();
+  const parts = [];
+  for (const key of keys) {
+    const value = styles[key] && styles[key].value ? String(styles[key].value).trim() : '';
+    if (!value) {
+      continue;
+    }
+    parts.push(`${key}: ${value};`);
+  }
+  return parts.join(' ');
+}
+
+function serializeHTMLFragment(root) {
+  if (!root || !Array.isArray(root.children)) {
+    return '';
+  }
+  return root.children.map((child) => serializeHTMLNode(child)).join('');
+}
+
+function serializeHTMLNode(node) {
+  if (!node) {
+    return '';
+  }
+  if (node.type === 'text') {
+    return node.content;
+  }
+  if (node.type === 'raw') {
+    return node.content;
+  }
+  if (node.type !== 'element') {
+    return '';
+  }
+
+  const attrs = formatTagAttributes(node.attrs);
+  if (VOID_HTML_TAGS.has(node.tagName)) {
+    return `<${node.tagName}${attrs}/>`;
+  }
+
+  const children = Array.isArray(node.children) ? node.children.map((child) => serializeHTMLNode(child)).join('') : '';
+  return `<${node.tagName}${attrs}>${children}</${node.tagName}>`;
+}
+
+function formatTagAttributes(attrs) {
+  const entries = Object.entries(attrs || {});
+  if (entries.length === 0) {
+    return '';
+  }
+  const parts = [];
+  for (const [name, value] of entries) {
+    if (typeof value !== 'string') {
+      parts.push(name);
+      continue;
+    }
+    parts.push(`${name}="${escapeAttributeValue(value)}"`);
+  }
+  return ` ${parts.join(' ')}`;
+}
+
+function escapeAttributeValue(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;');
+}
+
+function tightenListParagraphs(html) {
+  const root = parseHTMLFragment(html);
+  walkElementNodes(root, (node) => {
+    if (node.tagName !== 'li' || !Array.isArray(node.children) || node.children.length === 0) {
+      return;
+    }
+    const nextChildren = [];
+    for (const child of node.children) {
+      if (child.type === 'element' && child.tagName === 'p') {
+        transferInheritableStyles(child, node);
+        if (Array.isArray(child.children) && child.children.length > 0) {
+          for (const grandchild of child.children) {
+            grandchild.parent = node;
+            nextChildren.push(grandchild);
+          }
+        }
+      } else {
+        nextChildren.push(child);
+      }
+    }
+    node.children = nextChildren;
+  });
+  return serializeHTMLFragment(root).trim();
+}
+
+function transferInheritableStyles(fromNode, toNode) {
+  const fromStyle = parseCSSDeclarations(fromNode.attrs.style || '');
+  const toStyle = parseCSSDeclarations(toNode.attrs.style || '');
+  let changed = false;
+
+  for (const [property, value] of Object.entries(fromStyle)) {
+    if (!INHERITABLE_STYLE_PROPERTIES.has(property)) {
+      continue;
+    }
+    if (toStyle[property]) {
+      continue;
+    }
+    toStyle[property] = value;
+    changed = true;
+  }
+
+  if (changed) {
+    toNode.attrs.style = formatStyleDeclarations(
+      Object.fromEntries(
+        Object.entries(toStyle).map(([property, value]) => [
+          property,
+          { value, specificity: INLINE_STYLE_MAX_SPECIFICITY, order: Number.MAX_SAFE_INTEGER }
+        ])
+      )
+    );
+  }
+}
+
+function removeListBreaks(html) {
+  const root = parseHTMLFragment(html);
+
+  const prune = (node, insideList) => {
+    if (!node || !Array.isArray(node.children)) {
+      return;
+    }
+    const inList = insideList || (node.type === 'element' && (node.tagName === 'ul' || node.tagName === 'ol' || node.tagName === 'li'));
+    const kept = [];
+    for (const child of node.children) {
+      if (inList && child.type === 'element' && child.tagName === 'br') {
+        continue;
+      }
+      kept.push(child);
+      prune(child, inList);
+    }
+    node.children = kept;
+  };
+
+  prune(root, false);
+  return serializeHTMLFragment(root).trim();
+}
+
+function stripNewlinesFromHTML(html) {
+  const root = parseHTMLFragment(html);
+
+  const rewrite = (node, inCodeBlock) => {
+    if (!node || !Array.isArray(node.children)) {
+      return;
+    }
+    const isCodeBlock = inCodeBlock || (node.type === 'element' && (node.tagName === 'pre' || node.tagName === 'code'));
+    const next = [];
+
+    for (const child of node.children) {
+      if (child.type === 'text') {
+        const text = String(child.content || '');
+        if (isCodeBlock) {
+          const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+          const lines = normalized.split('\n');
+          for (let idx = 0; idx < lines.length; idx += 1) {
+            const part = lines[idx];
+            if (part) {
+              next.push({ type: 'text', content: part, parent: node });
+            }
+            if (idx < lines.length - 1) {
+              next.push({ type: 'element', tagName: 'br', attrs: {}, children: [], parent: node });
+            }
+          }
+        } else {
+          const compact = text.replace(/\r\n/g, '').replace(/\r/g, '').replace(/\n/g, '');
+          if (compact) {
+            next.push({ type: 'text', content: compact, parent: node });
+          }
+        }
+        continue;
+      }
+      rewrite(child, isCodeBlock);
+      next.push(child);
+    }
+
+    node.children = next;
+  };
+
+  rewrite(root, false);
+  return serializeHTMLFragment(root).trim();
+}
+
+function unescapeStyleEntities(html) {
+  const key = 'style="';
+  let out = '';
+  let idx = 0;
+
+  while (idx < html.length) {
+    const pos = html.indexOf(key, idx);
+    if (pos < 0) {
+      out += html.slice(idx);
+      break;
+    }
+    out += html.slice(idx, pos + key.length);
+    let cursor = pos + key.length;
+    while (cursor < html.length && html[cursor] !== '"') {
+      cursor += 1;
+    }
+    const styleValue = html.slice(pos + key.length, cursor).replace(/&#39;/g, "'").replace(/&apos;/g, "'");
+    out += styleValue;
+    if (cursor < html.length) {
+      out += '"';
+      idx = cursor + 1;
+    } else {
+      idx = cursor;
+    }
+  }
+
+  return out;
 }
 
 function stripTags(html) {
@@ -2731,12 +3866,7 @@ function runGoCore(coreArgs) {
     process.exit(2);
   }
 
-  const goCheck = spawnSync('go', ['version'], {
-    cwd: rootDir,
-    stdio: 'ignore'
-  });
-
-  if (goCheck.error || goCheck.status !== 0) {
+  if (!hasGoRuntime()) {
     process.stderr.write('node-wxcli: Go runtime is required to run core commands.\n');
     process.stderr.write('node-wxcli: Install Go 1.24+ (or provide ./bin/wxcli) and retry.\n');
     process.exit(127);
@@ -2767,4 +3897,16 @@ function runCommand(command, commandArgs, cwd) {
   }
 
   process.exit(typeof result.status === 'number' ? result.status : 1);
+}
+
+function hasGoRuntime() {
+  if (goRuntimeAvailableCache !== null) {
+    return goRuntimeAvailableCache;
+  }
+  const goCheck = spawnSync('go', ['version'], {
+    cwd: rootDir,
+    stdio: 'ignore'
+  });
+  goRuntimeAvailableCache = !goCheck.error && goCheck.status === 0;
+  return goRuntimeAvailableCache;
 }
