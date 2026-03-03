@@ -6,16 +6,26 @@ Weixin CLI for subscription accounts. Manages auth, access_token caching, and dr
 
 - Draftbox: add/get/list/delete
 - Material: get/list/delete/count/upload/update-news for permanent materials
-- Auth: AppID in config; AppSecret/access_token in keyring (Linux: config file), access_token caching + refresh
+- Auth: Node mode stores AppID in `config.json` and AppSecret/access_token in `secrets.json` (no keyring dependency); Go core keeps existing platform behavior
 - Output modes: human (default), JSON, plain
 - Retry/backoff for 429/5xx
-- Keyring backend selection on macOS/Windows
+- Go core keyring backend selection on macOS/Windows
 
 ## Install
 
-### npm / npx (Node CLI 包装层)
+### npm / npx (Node CLI)
 
-Requires Go 1.24+ at runtime when no local `./bin/wxcli` is available (the Node CLI forwards to Go core commands).
+`node-wxcli` stage-2 parity table:
+
+| Command group | Parity status | Notes |
+| --- | --- | --- |
+| `auth` | Node-native (`set/login/status/clear/keyring`) | Uses Node-mode `config.json` + `secrets.json` |
+| `config` | Node-native (`path`) | Uses Node-mode storage |
+| `draft` | Node-native (`add/get/list/delete`) | Uses Node token refresh + Weixin API calls; markdown/css rendering is pure JS (no Go helper) |
+| `material` | Node-native (`get/list/delete/count/upload/add-news/update-news`) | Includes JSON/plain/human output parity |
+| Other / future commands | Go core fallback (`node-wxcli core ...`) | Uses `./bin/wxcli` or `go run ./src/cmd/wxcli` |
+
+Commands outside the table’s Node-native set are forwarded to the Go core CLI. If no local `./bin/wxcli` exists, Go 1.24+ is required at runtime (`go run ./src/cmd/wxcli ...` fallback).
 
 ```bash
 # Global install
@@ -26,12 +36,18 @@ node-wxcli --help
 npx --yes node-wxcli --help
 ```
 
-Core command passthrough examples:
+Examples:
 
 ```bash
 node-wxcli auth status --json
+node-wxcli config path
+node-wxcli draft list --json
+node-wxcli material count --plain
+node-wxcli core auth status --json
 node-wxcli core --help
 ```
+
+Node mode stores local data under the user config directory (`node-wxcli/config.json` and `node-wxcli/secrets.json`), which is intentionally separate from Go CLI storage (`wxcli/...`). Set `NODE_WXCLI_CONFIG_DIR` to override the Node-mode directory.
 
 ### macOS (Homebrew Cask)
 
@@ -62,8 +78,11 @@ go build -o bin/wxcli ./src/cmd/wxcli
 
 AppID is stored in config.json. On macOS/Windows, AppSecret/access_token are stored in the keyring; on Linux they are stored in config.json.
 
+For Node mode (`node-wxcli` native commands), config and secrets are stored in a separate `node-wxcli` directory (`config.json` + `secrets.json`), and Node mode does not depend on OS keyring.
+
 ```bash
 wxcli config path
+node-wxcli config path
 ```
 
 ## Auth
@@ -72,12 +91,14 @@ Set AppID/AppSecret:
 
 ```bash
 wxcli auth set --appid YOUR_APPID --appsecret YOUR_SECRET
+node-wxcli auth set --appid YOUR_APPID --appsecret YOUR_SECRET
 ```
 
 Interactive login:
 
 ```bash
 wxcli auth login
+node-wxcli auth login
 ```
 
 Check status:
@@ -86,12 +107,14 @@ Check status:
 wxcli auth status
 wxcli auth status --json
 wxcli auth status --plain
+node-wxcli auth status --json
 ```
 
 Clear secrets:
 
 ```bash
 wxcli auth clear
+node-wxcli auth clear
 ```
 
 Keyring backend (macOS/Windows):
@@ -101,6 +124,8 @@ wxcli auth keyring
 wxcli auth keyring auto
 wxcli auth keyring keychain
 wxcli auth keyring file
+node-wxcli auth keyring
+node-wxcli auth keyring file
 ```
 
 ## Draftbox
@@ -113,6 +138,8 @@ wxcli draft add --title "Hello" --content "<p>Hi</p>" --thumb-media-id MEDIA_ID
 
 Optional: comments are enabled by default. Disable with `--need-open-comment 0` (alias `--need_open_comment`). Require fans-only comments with `--only-fans-can-comment 1` (alias `--only_fans_can_comment`).
 Optional: set article author with `--author "Your Name"`.
+
+For `node-wxcli draft add --format markdown [--css-path ...]`, markdown rendering and CSS inlining run in pure JavaScript. This path no longer executes `go run` helper binaries and supports broader GFM-like structures (table/blockquote/task-list/strikethrough/autolink) plus richer selector matching for CSS inline.
 
 Read HTML content from stdin:
 
@@ -212,6 +239,14 @@ wxcli --base-url http://127.0.0.1:9000 draft list --json
 ## Tests
 
 ```bash
+# Node-only validations (rendering + selector coverage + node/core parity matrix + retry paths)
+npm run test:node
+npm run verify:node
+
+# Optional real Weixin API smoke (skips unless LIVE_WXCLI_APPID/LIVE_WXCLI_APPSECRET are set)
+npm run test:node:live
+
+# Go suite (for Go core)
 CGO_ENABLED=0 go test ./...
 ```
 
@@ -220,9 +255,14 @@ CGO_ENABLED=0 go test ./...
 - On macOS/Windows, AppSecret/access_token are stored in the keyring, not config.json
 - On Linux, AppSecret/access_token are stored in config.json (0600)
 - Keyring backend can be configured via `wxcli auth keyring` or env vars on macOS/Windows
+- Node mode (`node-wxcli` native auth/config) stores secrets in `node-wxcli/secrets.json` (0600), separate from Go mode
 - Error output redacts `secret=` and `access_token=` query params
 
-## Environment Variables (macOS/Windows)
+## Environment Variables
 
 - `WXCLI_KEYRING_BACKEND`: `auto|keychain|file`
 - `WXCLI_KEYRING_PASSWORD`: password for file backend (non‑interactive)
+- `NODE_WXCLI_CONFIG_DIR`: override Node mode config directory (`node-wxcli`)
+- `LIVE_WXCLI_APPID`: optional appid for `npm run test:node:live`
+- `LIVE_WXCLI_APPSECRET`: optional appsecret for `npm run test:node:live`
+- `LIVE_WXCLI_BASE_URL`: optional base URL override for `npm run test:node:live`
