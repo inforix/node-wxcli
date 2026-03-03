@@ -5,7 +5,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
-const { spawnSync } = require('node:child_process');
 
 const rootDir = path.resolve(__dirname, '..');
 const pkg = loadPackageJSON();
@@ -61,8 +60,6 @@ const INHERITABLE_STYLE_PROPERTIES = new Set([
   'word-spacing'
 ]);
 
-let goRuntimeAvailableCache = null;
-
 class CliError extends Error {
   constructor(code, message) {
     super(message);
@@ -91,15 +88,9 @@ async function main() {
     return;
   }
 
-  if (args[0] === 'core') {
-    runGoCore(args.slice(1));
-    return;
-  }
-
   const rootParsed = parseLeadingRootFlagsLoose(args);
   if (!rootParsed) {
-    runGoCore(args);
-    return;
+    usage('unknown flag or invalid usage');
   }
 
   const { flags: rootFlags, command, rest } = rootParsed;
@@ -125,7 +116,7 @@ async function main() {
     return;
   }
 
-  runGoCore(args);
+  usage(`unknown command: ${command}`);
 }
 
 function usage(message) {
@@ -150,7 +141,7 @@ function printHelp() {
   const lines = [
     `${name} v${version}`,
     '',
-    'Node CLI for wxcli with staged command parity.',
+    'Node CLI for Weixin Official Account draft/material operations.',
     '',
     'Usage:',
     '  node-wxcli --help',
@@ -159,8 +150,6 @@ function printHelp() {
     '  node-wxcli [root flags] config path',
     '  node-wxcli [root flags] draft <subcommand> [flags]',
     '  node-wxcli [root flags] material <subcommand> [flags]',
-    '  node-wxcli core [wxcli args...]',
-    '  node-wxcli [wxcli args...]',
     '',
     'Root Flags:',
     '  -j, --json      Output JSON',
@@ -186,12 +175,8 @@ function printHelp() {
     '  node-wxcli config path',
     '  node-wxcli draft list --json',
     '  node-wxcli material count',
-    '  node-wxcli core --help',
     '',
     'Notes:',
-    '  - Commands outside the Node-native parity set are forwarded to the Go core CLI.',
-    '  - Uses ./bin/wxcli when available, otherwise runs go run ./src/cmd/wxcli.',
-    '  - Go toolchain is required when ./bin/wxcli is not present.',
     `  - Set ${NODE_CONFIG_DIR_ENV} to override the Node-mode storage directory.`
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
@@ -4554,63 +4539,4 @@ function safePath(pathFn) {
   } catch {
     return 'unavailable';
   }
-}
-
-function runGoCore(coreArgs) {
-  const localBinary = path.join(rootDir, 'bin', 'wxcli');
-  if (isExecutable(localBinary)) {
-    runCommand(localBinary, coreArgs, rootDir);
-    return;
-  }
-
-  const goMainDir = path.join(rootDir, 'src', 'cmd', 'wxcli');
-  if (!fs.existsSync(goMainDir)) {
-    process.stderr.write('node-wxcli: Go core entrypoint is missing: ./src/cmd/wxcli\n');
-    process.stderr.write('node-wxcli: Placeholder mode only. Restore source files to enable core commands.\n');
-    process.exit(2);
-  }
-
-  if (!hasGoRuntime()) {
-    process.stderr.write('node-wxcli: Go runtime is required to run core commands.\n');
-    process.stderr.write('node-wxcli: Install Go 1.24+ (or provide ./bin/wxcli) and retry.\n');
-    process.exit(127);
-  }
-
-  runCommand('go', ['run', './src/cmd/wxcli', ...coreArgs], rootDir);
-}
-
-function isExecutable(filePath) {
-  try {
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function runCommand(command, commandArgs, cwd) {
-  const result = spawnSync(command, commandArgs, {
-    cwd,
-    stdio: 'inherit',
-    env: process.env
-  });
-
-  if (result.error) {
-    process.stderr.write(`node-wxcli: failed to start core command: ${result.error.message}\n`);
-    process.exit(1);
-  }
-
-  process.exit(typeof result.status === 'number' ? result.status : 1);
-}
-
-function hasGoRuntime() {
-  if (goRuntimeAvailableCache !== null) {
-    return goRuntimeAvailableCache;
-  }
-  const goCheck = spawnSync('go', ['version'], {
-    cwd: rootDir,
-    stdio: 'ignore'
-  });
-  goRuntimeAvailableCache = !goCheck.error && goCheck.status === 0;
-  return goRuntimeAvailableCache;
 }

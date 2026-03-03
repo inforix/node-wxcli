@@ -1,19 +1,14 @@
 {
   "name": "node-wxcli",
   "version": "0.1.0",
-  "description": "Node CLI wrapper for wxcli Go core commands.",
+  "description": "Node.js CLI for Weixin Official Account draftbox/material operations.",
   "bin": {
-    "node-wxcli": "./bin/node-wxcli.js"
+    "node-wxcli": "bin/node-wxcli.js"
   },
   "files": [
     "bin/node-wxcli.js",
-    "src/**",
-    "mdinline/**",
     "assets/**",
-    "go.mod",
-    "go.sum",
-    "README.md",
-    "MIGRATION_NODE.md"
+    "README.md"
   ],
   "engines": {
     "node": ">=18.18.0"
