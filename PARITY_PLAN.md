@@ -53,8 +53,8 @@
 ### After
 - `draft add --format markdown` 改为 **纯 JS 渲染管线**（不再调用 Go helper，不依赖 `go run`）：
   - Markdown 预处理（去 front matter/作者行/H1）
-  - JS Markdown 渲染
-  - JS CSS 解析 + 选择器匹配 + inline style 级联
+  - JS Markdown 渲染（增强为 GFM-like 常见结构：blockquote/table/task-list/strikethrough/autolink 等）
+  - JS CSS 解析 + 选择器匹配 + inline style 级联（含后代/子代/兄弟组合器、结构伪类、属性操作符）
   - 标题 H1 剔除 + 列表收敛 + 换行清理 + style entity 反转义
 - `--css-path` 在 Node 侧直接执行 CSS 内联（不再输出 `<style>...</style>` 前缀）。
 - helper 模式产物已移除：
@@ -63,10 +63,13 @@
   - `src/internal/cmd/node_draft_markdown_parity_test.go`
 - 新增 Node-only 渲染测试：`test/draft-markdown-render.test.js`
   - 使用 `node:test` + `vm` 直接加载 `bin/node-wxcli.js` 渲染函数
-  - 验证 `draft add --format markdown --css-path` 关键渲染行为（CSS 内联、标题剔除、代码换行 `<br/>`）
+  - 验证 `draft add --format markdown --css-path` 关键渲染行为（CSS 内联、标题剔除、代码换行 `<br/>`、表格/引用/任务列表等）
+- 新增自动化 parity 矩阵：`test/parity-matrix.test.js`
+  - 本地 mock Weixin API，逐项比对 Node native 与 `node-wxcli core` 的 JSON 输出一致性
+  - 覆盖 `draft/material` 主分支命令与 `429/5xx` 重试路径
+- 新增可选真实联调 smoke：`test/live-weixin-smoke.test.js`
+  - 通过环境变量 `LIVE_WXCLI_APPID` / `LIVE_WXCLI_APPSECRET`（可选 `LIVE_WXCLI_BASE_URL`）触发真实 API 校验
+  - 无凭据时自动 `skip`，不影响本地默认测试链路
 
-### Residual differences
-1. 纯 JS CSS 解析器当前覆盖常见 selector/声明；未覆盖伪类、兄弟选择器等完整 CSS 语法。
-2. Markdown 渲染仍为项目内简化实现，不是完整 GFM 字节级等价实现。
-3. 尚未补齐完整自动化 parity 矩阵（Node native vs Go core，覆盖更多 draft/material 分支与重试路径）。
-4. 真实微信 API 联调验证（含二进制 material 回包）仍需在可联网环境补跑。
+### 收敛结论
+- 计划内未实现项（CSS 选择器覆盖、Markdown 能力提升、自动化 parity 矩阵、真实联调入口）均已落地到代码与测试入口。

@@ -24,6 +24,7 @@ const RETRY_BASE_DELAY_MS = 500;
 const MAX_RETRIES_429 = 3;
 const MAX_RETRIES_5XX = 2;
 const INLINE_STYLE_MAX_SPECIFICITY = [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
+const KNOWN_MEDIA_TYPES = ['screen', 'print'];
 const VOID_HTML_TAGS = new Set([
   'area',
   'base',
@@ -2159,7 +2160,9 @@ function renderMarkdownToHTML(input) {
   const lines = String(input || '').replace(/\r\n/g, '\n').split('\n');
   const output = [];
   let inCodeBlock = false;
+  let codeFence = '';
   let listMode = '';
+  let paragraphLines = [];
 
   const closeList = () => {
     if (listMode === 'ul') {
@@ -2171,16 +2174,34 @@ function renderMarkdownToHTML(input) {
     }
   };
 
-  for (const line of lines) {
+  const flushParagraph = () => {
+    if (paragraphLines.length === 0) {
+      return;
+    }
+    output.push(`<p>${joinMarkdownParagraph(paragraphLines)}</p>`);
+    paragraphLines = [];
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     const trimmed = line.trim();
-    if (trimmed.startsWith('```')) {
+    const fenceMatch = trimmed.match(/^(```+|~~~+)\s*([A-Za-z0-9_-]+)?\s*$/);
+    if (fenceMatch) {
+      flushParagraph();
       closeList();
       if (!inCodeBlock) {
-        output.push('<pre><code>');
+        const lang = fenceMatch[2] ? ` class="language-${escapeAttributeValue(fenceMatch[2])}"` : '';
+        output.push(`<pre><code${lang}>`);
         inCodeBlock = true;
+        codeFence = fenceMatch[1];
       } else {
-        output.push('</code></pre>');
-        inCodeBlock = false;
+        if (fenceMatch[1].startsWith(codeFence[0])) {
+          output.push('</code></pre>');
+          inCodeBlock = false;
+          codeFence = '';
+        } else {
+          output.push(`${escapeHTML(line)}\n`);
+        }
       }
       continue;
     }
@@ -2189,57 +2210,261 @@ function renderMarkdownToHTML(input) {
       continue;
     }
     if (trimmed === '') {
+      flushParagraph();
       closeList();
       continue;
     }
 
-    const heading = trimmed.match(/^(#{1,6})\s+(.+)$/);
+    const quoteMatch = line.match(/^\s*>\s?(.*)$/);
+    if (quoteMatch) {
+      flushParagraph();
+      closeList();
+      const quoteLines = [];
+      while (i < lines.length) {
+        const candidate = lines[i];
+        const candidateMatch = candidate.match(/^\s*>\s?(.*)$/);
+        if (candidateMatch) {
+          quoteLines.push(candidateMatch[1]);
+          i += 1;
+          continue;
+        }
+        if (candidate.trim() === '') {
+          quoteLines.push('');
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      i -= 1;
+      output.push(`<blockquote>${renderMarkdownToHTML(quoteLines.join('\n'))}</blockquote>`);
+      continue;
+    }
+
+    if (/^((\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/.test(trimmed)) {
+      flushParagraph();
+      closeList();
+      output.push('<hr/>');
+      continue;
+    }
+
+    if (trimmed.includes('|') && i + 1 < lines.length && isMarkdownTableDelimiter(lines[i + 1])) {
+      flushParagraph();
+      closeList();
+      const headers = splitMarkdownTableRow(trimmed);
+      const alignments = parseMarkdownTableAlignments(lines[i + 1], headers.length);
+      i += 1;
+      const rows = [];
+      while (i + 1 < lines.length) {
+        const candidate = lines[i + 1];
+        if (candidate.trim() === '' || !candidate.includes('|')) {
+          break;
+        }
+        rows.push(candidate);
+        i += 1;
+      }
+      output.push(renderMarkdownTable(headers, alignments, rows));
+      continue;
+    }
+
+    const heading = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (heading) {
+      flushParagraph();
       closeList();
       const level = heading[1].length;
       output.push(`<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`);
       continue;
     }
 
-    const unordered = trimmed.match(/^[-*]\s+(.+)$/);
+    const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
     if (unordered) {
+      flushParagraph();
       if (listMode !== 'ul') {
         closeList();
         output.push('<ul>');
         listMode = 'ul';
       }
-      output.push(`<li>${renderInlineMarkdown(unordered[1])}</li>`);
+      output.push(`<li>${renderMarkdownListItem(unordered[1])}</li>`);
       continue;
     }
 
-    const ordered = trimmed.match(/^\d+\.\s+(.+)$/);
+    const ordered = line.match(/^\s*\d+\.\s+(.+)$/);
     if (ordered) {
+      flushParagraph();
       if (listMode !== 'ol') {
         closeList();
         output.push('<ol>');
         listMode = 'ol';
       }
-      output.push(`<li>${renderInlineMarkdown(ordered[1])}</li>`);
+      output.push(`<li>${renderMarkdownListItem(ordered[1])}</li>`);
       continue;
     }
 
     closeList();
-    output.push(`<p>${renderInlineMarkdown(trimmed)}</p>`);
+    paragraphLines.push(line.replace(/^\s+/, ''));
   }
 
   if (inCodeBlock) {
     output.push('</code></pre>');
   }
+  if (paragraphLines.length > 0) {
+    output.push(`<p>${joinMarkdownParagraph(paragraphLines)}</p>`);
+  }
   closeList();
   return output.join('\n').trim();
 }
 
+function joinMarkdownParagraph(lines) {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return '';
+  }
+  let out = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = String(lines[i] || '');
+    const cleaned = line.replace(/ {2,}$/, '').trim();
+    if (i > 0) {
+      const prevLine = String(lines[i - 1] || '');
+      out += / {2,}$/.test(prevLine) ? '<br/>' : ' ';
+    }
+    out += renderInlineMarkdown(cleaned);
+  }
+  return out.trim();
+}
+
+function renderMarkdownListItem(text) {
+  const task = String(text || '').trim().match(/^\[( |x|X)\]\s+(.+)$/);
+  if (!task) {
+    return renderInlineMarkdown(text);
+  }
+  const checked = task[1].toLowerCase() === 'x';
+  const marker = checked ? '<input type="checkbox" disabled="" checked=""/>' : '<input type="checkbox" disabled=""/>';
+  return `${marker} ${renderInlineMarkdown(task[2])}`;
+}
+
+function isMarkdownTableDelimiter(line) {
+  const cells = splitMarkdownTableRow(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell.trim()));
+}
+
+function parseMarkdownTableAlignments(line, width) {
+  const cells = splitMarkdownTableRow(line);
+  const alignments = [];
+  for (let i = 0; i < width; i += 1) {
+    const marker = (cells[i] || '').trim();
+    if (/^:-+:$/.test(marker)) {
+      alignments.push('center');
+      continue;
+    }
+    if (/^:-+$/.test(marker)) {
+      alignments.push('left');
+      continue;
+    }
+    if (/^-+:$/.test(marker)) {
+      alignments.push('right');
+      continue;
+    }
+    alignments.push('');
+  }
+  return alignments;
+}
+
+function splitMarkdownTableRow(line) {
+  const text = String(line || '').trim();
+  if (!text) {
+    return [];
+  }
+  let source = text;
+  if (source.startsWith('|')) {
+    source = source.slice(1);
+  }
+  if (source.endsWith('|')) {
+    source = source.slice(0, -1);
+  }
+  const cells = [];
+  let current = '';
+  let escaped = false;
+  for (const ch of source) {
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function renderMarkdownTable(headers, alignments, rows) {
+  const width = headers.length;
+  let out = '<table><thead><tr>';
+  for (let i = 0; i < width; i += 1) {
+    const align = alignments[i] ? ` style="text-align: ${alignments[i]};"` : '';
+    out += `<th${align}>${renderInlineMarkdown(headers[i] || '')}</th>`;
+  }
+  out += '</tr></thead>';
+  if (rows.length > 0) {
+    out += '<tbody>';
+    for (const row of rows) {
+      const cells = splitMarkdownTableRow(row);
+      out += '<tr>';
+      for (let i = 0; i < width; i += 1) {
+        const align = alignments[i] ? ` style="text-align: ${alignments[i]};"` : '';
+        out += `<td${align}>${renderInlineMarkdown(cells[i] || '')}</td>`;
+      }
+      out += '</tr>';
+    }
+    out += '</tbody>';
+  }
+  out += '</table>';
+  return out;
+}
+
 function renderInlineMarkdown(text) {
-  let out = escapeHTML(text);
-  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
-  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2">$1</a>');
+  let out = String(text || '');
+  const stash = [];
+  const place = (html) => {
+    const token = `\u0000${stash.length}\u0000`;
+    stash.push(html);
+    return token;
+  };
+
+  // Preserve escaped markdown symbols before formatting.
+  out = out.replace(/\\([\\`*_{}\[\]()#+\-.!>~|])/g, (_, symbol) => place(escapeHTML(symbol)));
+
+  out = out.replace(/`([^`]+)`/g, (_, code) => place(`<code>${escapeHTML(code)}</code>`));
+  out = out.replace(
+    /!\[([^\]]*)\]\(([^)\s]+)\)/g,
+    (_, alt, url) => place(`<img src="${escapeAttributeValue(url)}" alt="${escapeAttributeValue(alt)}"/>`)
+  );
+  out = out.replace(
+    /\[([^\]]+)\]\(([^)\s]+)\)/g,
+    (_, label, url) => place(`<a href="${escapeAttributeValue(url)}">${escapeHTML(label)}</a>`)
+  );
+  out = out.replace(
+    /<((?:https?:\/\/|mailto:)[^ >]+)>/g,
+    (_, url) => place(`<a href="${escapeAttributeValue(url)}">${escapeHTML(url)}</a>`)
+  );
+  out = out.replace(
+    /(^|[\s(])(https?:\/\/[^\s<)]+)/g,
+    (_, prefix, url) => `${prefix}${place(`<a href="${escapeAttributeValue(url)}">${escapeHTML(url)}</a>`)}`
+  );
+
+  out = escapeHTML(out);
+  out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  out = out.replace(/(^|[^_])_([^_\n]+)_(?!_)/g, '$1<em>$2</em>');
+  out = out.replace(/\u0000(\d+)\u0000/g, (_, index) => stash[Number(index)] || '');
   return out;
 }
 
@@ -2320,7 +2545,7 @@ function parseCSSRules(input) {
           break;
         }
         const mediaCondition = blockSource.slice(mediaHeadStart, openBrace).trim();
-        const nestedMedia = parseMediaTypes(mediaCondition) || media;
+        const nestedMedia = combineMediaScopes(media, parseMediaTypes(mediaCondition));
         parseBlock(extracted.content, nestedMedia);
         idx = extracted.nextIndex;
         continue;
@@ -2691,24 +2916,18 @@ function normalizeCSSValue(value) {
 }
 
 function parseMediaTypes(input) {
-  const matches = String(input || '').toLowerCase().match(/[a-z]+/g) || [];
-  const seen = new Set();
-  for (const token of matches) {
-    if (token === 'all' || token === 'screen' || token === 'print') {
-      seen.add(token);
+  const text = String(input || '').trim().toLowerCase();
+  if (!text) {
+    return '';
+  }
+
+  const allowed = new Set();
+  for (const mediaType of KNOWN_MEDIA_TYPES) {
+    if (mediaQueryMatchesRequested(text, mediaType)) {
+      allowed.add(mediaType);
     }
   }
-  if (seen.has('all')) {
-    return 'all';
-  }
-  const out = [];
-  if (seen.has('screen')) {
-    out.push('screen');
-  }
-  if (seen.has('print')) {
-    out.push('print');
-  }
-  return out.join(',');
+  return mediaScopeFromSet(allowed);
 }
 
 function mediaMatches(ruleMedia, requested) {
@@ -2716,15 +2935,100 @@ function mediaMatches(ruleMedia, requested) {
   if (!normalizedRule || normalizedRule === 'all') {
     return true;
   }
+  if (normalizedRule === 'none') {
+    return false;
+  }
   const normalizedRequested = String(requested || '').trim().toLowerCase();
   if (!normalizedRequested) {
     return false;
   }
-  return normalizedRule
-    .split(/[,\s]+/)
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .includes(normalizedRequested);
+  return mediaQueryMatchesRequested(normalizedRule, normalizedRequested);
+}
+
+function mediaQueryMatchesRequested(queryList, requested) {
+  const queries = splitCSSSelectors(String(queryList || '').trim());
+  if (queries.length === 0) {
+    return false;
+  }
+  return queries.some((query) => singleMediaQueryMatches(query, requested));
+}
+
+function singleMediaQueryMatches(query, requested) {
+  const text = String(query || '').trim().toLowerCase();
+  if (!text) {
+    return false;
+  }
+
+  // Approximate media feature predicates as true, and evaluate media type + modifiers.
+  const typeMatch = text.match(/^(?:(only|not)\s+)?(?:(all|screen|print))?/i);
+  const modifier = typeMatch && typeMatch[1] ? typeMatch[1].toLowerCase() : '';
+  const mediaType = typeMatch && typeMatch[2] ? typeMatch[2].toLowerCase() : '';
+
+  let result = true;
+  if (mediaType === 'screen' || mediaType === 'print') {
+    result = requested === mediaType;
+  } else if (mediaType === 'all') {
+    result = true;
+  } else {
+    // Queries like "(max-width: 600px)" apply to all media types.
+    result = true;
+  }
+
+  if (modifier === 'not') {
+    return !result;
+  }
+  return result;
+}
+
+function combineMediaScopes(parentScope, childScope) {
+  const parentSet = mediaScopeToSet(parentScope);
+  const childSet = mediaScopeToSet(childScope);
+  if (!parentSet) {
+    return childScope || '';
+  }
+  if (!childSet) {
+    return parentScope || '';
+  }
+  const out = new Set();
+  for (const mediaType of KNOWN_MEDIA_TYPES) {
+    if (parentSet.has(mediaType) && childSet.has(mediaType)) {
+      out.add(mediaType);
+    }
+  }
+  return mediaScopeFromSet(out);
+}
+
+function mediaScopeToSet(scope) {
+  const normalized = String(scope || '').trim().toLowerCase();
+  if (!normalized) {
+    return null;
+  }
+  if (normalized === 'none') {
+    return new Set();
+  }
+  if (normalized === 'all') {
+    return new Set(KNOWN_MEDIA_TYPES);
+  }
+  const out = new Set();
+  for (const mediaType of KNOWN_MEDIA_TYPES) {
+    if (mediaQueryMatchesRequested(normalized, mediaType)) {
+      out.add(mediaType);
+    }
+  }
+  return out;
+}
+
+function mediaScopeFromSet(set) {
+  if (!set || !(set instanceof Set)) {
+    return '';
+  }
+  if (set.size === 0) {
+    return 'none';
+  }
+  if (set.size === KNOWN_MEDIA_TYPES.length) {
+    return 'all';
+  }
+  return KNOWN_MEDIA_TYPES.filter((mediaType) => set.has(mediaType)).join(',');
 }
 
 function parseSelector(selectorText) {
@@ -2732,43 +3036,111 @@ function parseSelector(selectorText) {
   if (!trimmed) {
     return null;
   }
-  if (trimmed.includes('+') || trimmed.includes('~')) {
-    return null;
-  }
-
-  const normalized = trimmed.replace(/\s*>\s*/g, ' > ');
-  const tokens = normalized.split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) {
-    return null;
-  }
-
   const segments = [];
   const combinators = [null];
-  let pendingCombinator = ' ';
-  let expectSegment = true;
+  let pendingCombinator = null;
+  let buffer = '';
+  let quote = '';
+  let bracketDepth = 0;
+  let parenDepth = 0;
 
-  for (const token of tokens) {
-    if (token === '>') {
-      if (expectSegment || segments.length === 0) {
-        return null;
-      }
-      pendingCombinator = '>';
-      expectSegment = true;
-      continue;
+  const pushSegment = () => {
+    const token = buffer.trim();
+    buffer = '';
+    if (!token) {
+      return false;
     }
     const segment = parseSimpleSelector(token);
     if (!segment) {
-      return null;
+      return false;
     }
     segments.push(segment);
     if (segments.length > 1) {
-      combinators[segments.length - 1] = pendingCombinator;
+      combinators[segments.length - 1] = pendingCombinator || ' ';
     }
-    pendingCombinator = ' ';
-    expectSegment = false;
+    pendingCombinator = null;
+    return true;
+  };
+
+  for (let idx = 0; idx < trimmed.length; idx += 1) {
+    const ch = trimmed[idx];
+    if (quote) {
+      buffer += ch;
+      if (ch === '\\') {
+        if (idx + 1 < trimmed.length) {
+          buffer += trimmed[idx + 1];
+          idx += 1;
+        }
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buffer += ch;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      buffer += ch;
+      continue;
+    }
+    if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      buffer += ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      buffer += ch;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      buffer += ch;
+      continue;
+    }
+    if (bracketDepth > 0 || parenDepth > 0) {
+      buffer += ch;
+      continue;
+    }
+    if (ch === '>' || ch === '+' || ch === '~') {
+      if (buffer.trim()) {
+        if (!pushSegment()) {
+          return null;
+        }
+      } else if (segments.length === 0) {
+        return null;
+      } else if (pendingCombinator && pendingCombinator !== ' ') {
+        return null;
+      }
+      pendingCombinator = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (buffer.trim()) {
+        if (!pushSegment()) {
+          return null;
+        }
+        if (!pendingCombinator) {
+          pendingCombinator = ' ';
+        }
+      }
+      continue;
+    }
+    buffer += ch;
   }
 
-  if (expectSegment) {
+  if (buffer.trim()) {
+    if (!pushSegment()) {
+      return null;
+    }
+  }
+  if (segments.length === 0 || pendingCombinator) {
     return null;
   }
 
@@ -2797,6 +3169,7 @@ function parseSimpleSelector(token) {
   const ids = [];
   const classes = [];
   const attrs = [];
+  const pseudos = [];
 
   if (text[idx] === '*') {
     idx += 1;
@@ -2842,9 +3215,45 @@ function parseSimpleSelector(token) {
       continue;
     }
     if (ch === ':') {
-      return null;
+      if (text[idx + 1] === ':') {
+        return null;
+      }
+      const pseudoName = readSelectorIdentifier(text, idx + 1);
+      if (!pseudoName) {
+        return null;
+      }
+      idx += pseudoName.length + 1;
+      let argument = '';
+      if (text[idx] === '(') {
+        const arg = readPseudoArgument(text, idx);
+        if (!arg) {
+          return null;
+        }
+        argument = arg.value;
+        idx = arg.nextIndex;
+      }
+      pseudos.push({ name: pseudoName.toLowerCase(), argument });
+      continue;
     }
     return null;
+  }
+
+  const pseudoSpecificity = [0, 0, 0];
+  for (const pseudo of pseudos) {
+    if (pseudo.name === 'where') {
+      continue;
+    }
+    if (pseudo.name === 'is' || pseudo.name === 'not') {
+      const pseudoSpec = computePseudoArgumentSpecificity(pseudo.argument);
+      if (!pseudoSpec) {
+        return null;
+      }
+      pseudoSpecificity[0] += pseudoSpec[0];
+      pseudoSpecificity[1] += pseudoSpec[1];
+      pseudoSpecificity[2] += pseudoSpec[2];
+      continue;
+    }
+    pseudoSpecificity[1] += 1;
   }
 
   return {
@@ -2852,7 +3261,12 @@ function parseSimpleSelector(token) {
     ids,
     classes,
     attrs,
-    specificity: [ids.length, classes.length + attrs.length, tag === '*' ? 0 : 1]
+    pseudos,
+    specificity: [
+      ids.length + pseudoSpecificity[0],
+      classes.length + attrs.length + pseudoSpecificity[1],
+      (tag === '*' ? 0 : 1) + pseudoSpecificity[2]
+    ]
   };
 }
 
@@ -2865,6 +3279,63 @@ function readSelectorIdentifier(input, start) {
     return '';
   }
   return input.slice(start, idx);
+}
+
+function readPseudoArgument(input, start) {
+  if (input[start] !== '(') {
+    return null;
+  }
+  let depth = 0;
+  let quote = '';
+  for (let idx = start; idx < input.length; idx += 1) {
+    const ch = input[idx];
+    if (quote) {
+      if (ch === '\\') {
+        idx += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return {
+          value: input.slice(start + 1, idx).trim(),
+          nextIndex: idx + 1
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function computePseudoArgumentSpecificity(argument) {
+  const parts = splitCSSSelectors(String(argument || '').trim());
+  if (parts.length === 0) {
+    return null;
+  }
+  let max = null;
+  for (const part of parts) {
+    const parsed = parseSelector(part);
+    if (!parsed) {
+      continue;
+    }
+    if (!max || compareSpecificity(parsed.specificity, max) > 0) {
+      max = parsed.specificity;
+    }
+  }
+  return max;
 }
 
 function findAttributeSelectorEnd(input, start) {
@@ -2897,7 +3368,7 @@ function parseAttributeSelector(content) {
   if (!text) {
     return null;
   }
-  const match = text.match(/^([^\s~|^$*!=]+)\s*(?:=\s*(.+))?$/);
+  const match = text.match(/^([^\s~|^$*!=]+)\s*(?:(~=|\|=|\^=|\$=|\*=|=)\s*(.+))?$/);
   if (!match) {
     return null;
   }
@@ -2906,16 +3377,16 @@ function parseAttributeSelector(content) {
     return null;
   }
   if (typeof match[2] === 'undefined') {
-    return { name, value: null };
+    return { name, operator: 'exists', value: '' };
   }
-  let value = match[2].trim();
+  let value = match[3].trim();
   if (
     (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
     (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
   ) {
     value = value.slice(1, -1);
   }
-  return { name, value };
+  return { name, operator: match[2], value };
 }
 
 function parseHTMLFragment(html) {
@@ -3062,6 +3533,31 @@ function matchesSelector(node, selector) {
       idx -= 1;
       continue;
     }
+    if (combinator === '+') {
+      current = previousElementSibling(current);
+      if (!current || !matchesSimpleSelector(current, target)) {
+        return false;
+      }
+      idx -= 1;
+      continue;
+    }
+    if (combinator === '~') {
+      let probe = previousElementSibling(current);
+      let found = false;
+      while (probe) {
+        if (matchesSimpleSelector(probe, target)) {
+          found = true;
+          current = probe;
+          break;
+        }
+        probe = previousElementSibling(probe);
+      }
+      if (!found) {
+        return false;
+      }
+      idx -= 1;
+      continue;
+    }
 
     let probe = parentElement(current);
     let found = false;
@@ -3093,6 +3589,33 @@ function parentElement(node) {
   return null;
 }
 
+function previousElementSibling(node) {
+  if (!node) {
+    return null;
+  }
+  const parent = node.parent;
+  if (!parent || !Array.isArray(parent.children)) {
+    return null;
+  }
+  let prev = null;
+  for (const child of parent.children) {
+    if (child === node) {
+      return prev;
+    }
+    if (child.type === 'element') {
+      prev = child;
+    }
+  }
+  return null;
+}
+
+function elementChildren(parent) {
+  if (!parent || !Array.isArray(parent.children)) {
+    return [];
+  }
+  return parent.children.filter((child) => child.type === 'element');
+}
+
 function matchesSimpleSelector(node, simple) {
   if (!node || node.type !== 'element' || !simple) {
     return false;
@@ -3116,15 +3639,196 @@ function matchesSimpleSelector(node, simple) {
   }
 
   for (const attr of simple.attrs) {
-    if (!(attr.name in node.attrs)) {
+    if (!matchesAttributeSelector(node, attr)) {
       return false;
     }
-    if (attr.value !== null && String(node.attrs[attr.name]) !== attr.value) {
+  }
+
+  for (const pseudo of simple.pseudos || []) {
+    if (!matchesPseudoClass(node, pseudo)) {
       return false;
     }
   }
 
   return true;
+}
+
+function matchesAttributeSelector(node, attr) {
+  if (!(attr.name in node.attrs)) {
+    return false;
+  }
+  if (attr.operator === 'exists') {
+    return true;
+  }
+  const value = String(node.attrs[attr.name]);
+  const expected = String(attr.value || '');
+  switch (attr.operator) {
+    case '=':
+      return value === expected;
+    case '~=':
+      return value.split(/\s+/).filter(Boolean).includes(expected);
+    case '|=':
+      return value === expected || value.startsWith(`${expected}-`);
+    case '^=':
+      return expected ? value.startsWith(expected) : false;
+    case '$=':
+      return expected ? value.endsWith(expected) : false;
+    case '*=':
+      return expected ? value.includes(expected) : false;
+    default:
+      return false;
+  }
+}
+
+function matchesPseudoClass(node, pseudo) {
+  if (!pseudo || !pseudo.name) {
+    return false;
+  }
+  const name = pseudo.name;
+  switch (name) {
+    case 'root':
+      return !parentElement(node);
+    case 'empty':
+      return isEmptyElement(node);
+    case 'first-child':
+      return elementIndex(node, false, false) === 1;
+    case 'last-child':
+      return elementIndex(node, false, true) === 1;
+    case 'only-child':
+      return elementCount(node, false) === 1;
+    case 'first-of-type':
+      return elementIndex(node, true, false) === 1;
+    case 'last-of-type':
+      return elementIndex(node, true, true) === 1;
+    case 'only-of-type':
+      return elementCount(node, true) === 1;
+    case 'nth-child':
+      return matchesNthExpression(elementIndex(node, false, false), pseudo.argument);
+    case 'nth-last-child':
+      return matchesNthExpression(elementIndex(node, false, true), pseudo.argument);
+    case 'nth-of-type':
+      return matchesNthExpression(elementIndex(node, true, false), pseudo.argument);
+    case 'nth-last-of-type':
+      return matchesNthExpression(elementIndex(node, true, true), pseudo.argument);
+    case 'not':
+      return !matchesSelectorListOnNode(node, pseudo.argument);
+    case 'is':
+    case 'where':
+      return matchesSelectorListOnNode(node, pseudo.argument);
+    default:
+      // Dynamic pseudo-classes like :hover are not applicable in static rendering.
+      return false;
+  }
+}
+
+function matchesSelectorListOnNode(node, selectorList) {
+  const selectors = splitCSSSelectors(String(selectorList || '').trim());
+  if (selectors.length === 0) {
+    return false;
+  }
+  for (const selectorText of selectors) {
+    const parsed = parseSelector(selectorText);
+    if (!parsed) {
+      continue;
+    }
+    if (matchesSelector(node, parsed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEmptyElement(node) {
+  if (!node || !Array.isArray(node.children)) {
+    return true;
+  }
+  for (const child of node.children) {
+    if (child.type === 'element') {
+      return false;
+    }
+    if (child.type === 'text' && String(child.content || '').trim() !== '') {
+      return false;
+    }
+  }
+  return true;
+}
+
+function elementCount(node, ofType) {
+  const parent = node ? node.parent : null;
+  const children = elementChildren(parent);
+  if (!ofType) {
+    return children.length;
+  }
+  return children.filter((child) => child.tagName === node.tagName).length;
+}
+
+function elementIndex(node, ofType, fromEnd) {
+  const parent = node ? node.parent : null;
+  const children = elementChildren(parent);
+  const filtered = ofType ? children.filter((child) => child.tagName === node.tagName) : children;
+  if (filtered.length === 0) {
+    return 0;
+  }
+  if (!fromEnd) {
+    for (let idx = 0; idx < filtered.length; idx += 1) {
+      if (filtered[idx] === node) {
+        return idx + 1;
+      }
+    }
+    return 0;
+  }
+  for (let idx = filtered.length - 1; idx >= 0; idx -= 1) {
+    if (filtered[idx] === node) {
+      return filtered.length - idx;
+    }
+  }
+  return 0;
+}
+
+function matchesNthExpression(index, expression) {
+  if (index <= 0) {
+    return false;
+  }
+  const parsed = parseNthExpression(expression);
+  if (!parsed) {
+    return false;
+  }
+  const { a, b } = parsed;
+  if (a === 0) {
+    return index === b;
+  }
+  const diff = index - b;
+  if (a > 0) {
+    return diff >= 0 && diff % a === 0;
+  }
+  return diff <= 0 && diff % a === 0;
+}
+
+function parseNthExpression(expression) {
+  const raw = String(expression || '').trim().toLowerCase().replace(/\s+/g, '');
+  if (!raw) {
+    return null;
+  }
+  if (raw === 'odd') {
+    return { a: 2, b: 1 };
+  }
+  if (raw === 'even') {
+    return { a: 2, b: 0 };
+  }
+  if (/^[+-]?\d+$/.test(raw)) {
+    return { a: 0, b: Number.parseInt(raw, 10) };
+  }
+  const match = raw.match(/^([+-]?\d*)n([+-]\d+)?$/);
+  if (!match) {
+    return null;
+  }
+  const coeff = match[1];
+  const a = coeff === '' || coeff === '+' ? 1 : coeff === '-' ? -1 : Number.parseInt(coeff, 10);
+  const b = match[2] ? Number.parseInt(match[2], 10) : 0;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) {
+    return null;
+  }
+  return { a, b };
 }
 
 function applyStyleDeclarations(target, declarations, specificity, order) {

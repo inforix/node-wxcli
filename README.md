@@ -6,10 +6,10 @@ Weixin CLI for subscription accounts. Manages auth, access_token caching, and dr
 
 - Draftbox: add/get/list/delete
 - Material: get/list/delete/count/upload/update-news for permanent materials
-- Auth: AppID in config; AppSecret/access_token in keyring (Linux: config file), access_token caching + refresh
+- Auth: Node mode stores AppID in `config.json` and AppSecret/access_token in `secrets.json` (no keyring dependency); Go core keeps existing platform behavior
 - Output modes: human (default), JSON, plain
 - Retry/backoff for 429/5xx
-- Keyring backend selection on macOS/Windows
+- Go core keyring backend selection on macOS/Windows
 
 ## Install
 
@@ -78,7 +78,7 @@ go build -o bin/wxcli ./src/cmd/wxcli
 
 AppID is stored in config.json. On macOS/Windows, AppSecret/access_token are stored in the keyring; on Linux they are stored in config.json.
 
-For Node mode (`node-wxcli` native commands), config and secrets are stored in a separate `node-wxcli` directory.
+For Node mode (`node-wxcli` native commands), config and secrets are stored in a separate `node-wxcli` directory (`config.json` + `secrets.json`), and Node mode does not depend on OS keyring.
 
 ```bash
 wxcli config path
@@ -139,7 +139,7 @@ wxcli draft add --title "Hello" --content "<p>Hi</p>" --thumb-media-id MEDIA_ID
 Optional: comments are enabled by default. Disable with `--need-open-comment 0` (alias `--need_open_comment`). Require fans-only comments with `--only-fans-can-comment 1` (alias `--only_fans_can_comment`).
 Optional: set article author with `--author "Your Name"`.
 
-For `node-wxcli draft add --format markdown [--css-path ...]`, markdown rendering and CSS inlining run in pure JavaScript. This path no longer executes `go run` helper binaries.
+For `node-wxcli draft add --format markdown [--css-path ...]`, markdown rendering and CSS inlining run in pure JavaScript. This path no longer executes `go run` helper binaries and supports broader GFM-like structures (table/blockquote/task-list/strikethrough/autolink) plus richer selector matching for CSS inline.
 
 Read HTML content from stdin:
 
@@ -239,9 +239,12 @@ wxcli --base-url http://127.0.0.1:9000 draft list --json
 ## Tests
 
 ```bash
-# Node-only validations (no Go helper dependency for markdown/css draft rendering)
+# Node-only validations (rendering + selector coverage + node/core parity matrix + retry paths)
 npm run test:node
 npm run verify:node
+
+# Optional real Weixin API smoke (skips unless LIVE_WXCLI_APPID/LIVE_WXCLI_APPSECRET are set)
+npm run test:node:live
 
 # Go suite (for Go core)
 CGO_ENABLED=0 go test ./...
@@ -260,3 +263,6 @@ CGO_ENABLED=0 go test ./...
 - `WXCLI_KEYRING_BACKEND`: `auto|keychain|file`
 - `WXCLI_KEYRING_PASSWORD`: password for file backend (non‑interactive)
 - `NODE_WXCLI_CONFIG_DIR`: override Node mode config directory (`node-wxcli`)
+- `LIVE_WXCLI_APPID`: optional appid for `npm run test:node:live`
+- `LIVE_WXCLI_APPSECRET`: optional appsecret for `npm run test:node:live`
+- `LIVE_WXCLI_BASE_URL`: optional base URL override for `npm run test:node:live`
