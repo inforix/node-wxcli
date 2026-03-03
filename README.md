@@ -15,16 +15,17 @@ Weixin CLI for subscription accounts. Manages auth, access_token caching, and dr
 
 ### npm / npx (Node CLI)
 
-`node-wxcli` has stage-2 Node-native parity for:
+`node-wxcli` stage-2 parity table:
 
-- `auth set`
-- `auth login`
-- `auth status`
-- `auth clear`
-- `auth keyring`
-- `config path`
+| Command group | Parity status | Notes |
+| --- | --- | --- |
+| `auth` | Node-native (`set/login/status/clear/keyring`) | Uses Node-mode `config.json` + `secrets.json` |
+| `config` | Node-native (`path`) | Uses Node-mode storage |
+| `draft` | Node-native (`add/get/list/delete`) | Uses Node token refresh + Weixin API calls |
+| `material` | Node-native (`get/list/delete/count/upload/add-news/update-news`) | Includes JSON/plain/human output parity |
+| Other / future commands | Go core fallback (`node-wxcli core ...`) | Uses `./bin/wxcli` or `go run ./src/cmd/wxcli` |
 
-All other commands are forwarded to the Go core CLI. If no local `./bin/wxcli` exists, Go 1.24+ is required at runtime (`go run ./src/cmd/wxcli ...` fallback).
+Commands outside the table’s Node-native set are forwarded to the Go core CLI. If no local `./bin/wxcli` exists, Go 1.24+ is required at runtime (`go run ./src/cmd/wxcli ...` fallback).
 
 ```bash
 # Global install
@@ -40,6 +41,8 @@ Examples:
 ```bash
 node-wxcli auth status --json
 node-wxcli config path
+node-wxcli draft list --json
+node-wxcli material count --plain
 node-wxcli core auth status --json
 node-wxcli core --help
 ```

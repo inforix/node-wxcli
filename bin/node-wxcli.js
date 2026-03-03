@@ -17,6 +17,12 @@ const BACKEND_AUTO = 'auto';
 const BACKEND_KEYCHAIN = 'keychain';
 const BACKEND_FILE = 'file';
 const VALID_BACKENDS = new Set([BACKEND_AUTO, BACKEND_KEYCHAIN, BACKEND_FILE]);
+const DEFAULT_API_BASE_URL = 'https://api.weixin.qq.com';
+const TOKEN_ENDPOINT_PATH = '/cgi-bin/token';
+const TOKEN_REFRESH_SKEW_MS = 5 * 60 * 1000;
+const RETRY_BASE_DELAY_MS = 500;
+const MAX_RETRIES_429 = 3;
+const MAX_RETRIES_5XX = 2;
 
 class CliError extends Error {
   constructor(code, message) {
@@ -71,6 +77,14 @@ async function main() {
     runConfig(rest, rootFlags);
     return;
   }
+  if (command === 'draft') {
+    await runDraft(rest, rootFlags);
+    return;
+  }
+  if (command === 'material') {
+    await runMaterial(rest, rootFlags);
+    return;
+  }
 
   runGoCore(args);
 }
@@ -104,6 +118,8 @@ function printHelp() {
     '  node-wxcli --version',
     '  node-wxcli [root flags] auth <subcommand> [flags]',
     '  node-wxcli [root flags] config path',
+    '  node-wxcli [root flags] draft <subcommand> [flags]',
+    '  node-wxcli [root flags] material <subcommand> [flags]',
     '  node-wxcli core [wxcli args...]',
     '  node-wxcli [wxcli args...]',
     '',
@@ -111,13 +127,15 @@ function printHelp() {
     '  -j, --json      Output JSON',
     '  -p, --plain     Output plain key=value lines when supported',
     '  --no-input      Never prompt; fail instead',
-    '  --base-url URL  Compatibility flag (forwarded in core mode)',
-    '  --color MODE    Compatibility flag (forwarded in core mode)',
-    '  -v, --verbose   Compatibility flag (forwarded in core mode)',
+    '  --base-url URL  Override API base URL',
+    '  --color MODE    Compatibility flag',
+    '  -v, --verbose   Compatibility flag',
     '',
     'Node-native parity (stage-2):',
     '  auth set/login/status/clear/keyring',
     '  config path',
+    '  draft add/get/list/delete',
+    '  material get/list/delete/count/upload/add-news/update-news',
     '',
     'Node-mode storage:',
     `  config:  ${nodeConfig}`,
@@ -127,10 +145,12 @@ function printHelp() {
     '  node-wxcli auth set --appid APPID --appsecret SECRET',
     '  node-wxcli auth status --json',
     '  node-wxcli config path',
+    '  node-wxcli draft list --json',
+    '  node-wxcli material count',
     '  node-wxcli core --help',
     '',
     'Notes:',
-    '  - Non-native commands are forwarded to the Go core CLI.',
+    '  - Commands outside the Node-native parity set are forwarded to the Go core CLI.',
     '  - Uses ./bin/wxcli when available, otherwise runs go run ./src/cmd/wxcli.',
     '  - Go toolchain is required when ./bin/wxcli is not present.',
     `  - Set ${NODE_CONFIG_DIR_ENV} to override the Node-mode storage directory.`
@@ -158,6 +178,182 @@ function printConfigHelp() {
   const lines = [
     'Usage:',
     '  node-wxcli [root flags] config path'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printDraftHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] draft add --title TITLE --content CONTENT --thumb-media-id MEDIA_ID [flags]',
+    '  node-wxcli [root flags] draft get MEDIA_ID',
+    '  node-wxcli [root flags] draft list [flags]',
+    '  node-wxcli [root flags] draft delete MEDIA_ID',
+    '',
+    'Subcommands:',
+    '  add     Add a draft',
+    '  get     Get a draft',
+    '  list    List drafts',
+    '  delete  Delete a draft'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printDraftAddHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] draft add --title TITLE --content CONTENT --thumb-media-id MEDIA_ID [flags]',
+    '',
+    'Flags:',
+    '  --title STRING                    Article title',
+    "  --content STRING                  Article content (HTML or Markdown); use '-' for stdin",
+    '  --format auto|html|markdown       Content format (default: auto)',
+    '  --css-path PATH                   Optional CSS file path',
+    '  --author STRING                   Article author',
+    '  --need-open-comment 0|1           Open comment (default: 1)',
+    '  --need_open_comment 0|1           Alias of --need-open-comment',
+    '  --only-fans-can-comment 0|1       Only fans can comment (default: 0)',
+    '  --only_fans_can_comment 0|1       Alias of --only-fans-can-comment',
+    '  --thumb-media-id STRING           Thumb media ID'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printDraftGetHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] draft get MEDIA_ID'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printDraftListHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] draft list [flags]',
+    '',
+    'Flags:',
+    '  --offset N       Offset (default: 0)',
+    '  --count N        Count 1-20 (default: 10)',
+    '  --no-content N   Skip content (default: 1)'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printDraftDeleteHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] draft delete MEDIA_ID'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printMaterialHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] material get MEDIA_ID [flags]',
+    '  node-wxcli [root flags] material list [flags]',
+    '  node-wxcli [root flags] material delete MEDIA_ID',
+    '  node-wxcli [root flags] material count',
+    '  node-wxcli [root flags] material upload --file FILE [flags]',
+    '  node-wxcli [root flags] material add-news --title TITLE --content CONTENT --thumb-media-id MEDIA_ID [flags]',
+    '  node-wxcli [root flags] material update-news MEDIA_ID --title TITLE --content CONTENT --thumb-media-id MEDIA_ID [flags]',
+    '',
+    'Subcommands:',
+    '  get/list/delete/count/upload/add-news/update-news'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printMaterialGetHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] material get MEDIA_ID [flags]',
+    '',
+    'Flags:',
+    "  --output PATH   Write binary material to file (use '-' for stdout)"
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printMaterialListHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] material list [flags]',
+    '',
+    'Flags:',
+    '  --type STRING    Material type: news|image|video|voice (default: news)',
+    '  --offset N       Offset (default: 0)',
+    '  --count N        Count 1-20 (default: 10)'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printMaterialDeleteHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] material delete MEDIA_ID'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printMaterialCountHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] material count'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printMaterialUploadHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] material upload --file FILE [flags]',
+    '',
+    'Flags:',
+    '  --type image|voice|video|thumb   Material type (default: image)',
+    '  --file PATH                       Path to file',
+    '  --title STRING                    Video title (video only)',
+    '  --description STRING              Video description (video only)'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printMaterialAddNewsHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] material add-news --title TITLE --content CONTENT --thumb-media-id MEDIA_ID [flags]',
+    '',
+    'Flags:',
+    '  --title STRING                   Article title',
+    "  --content STRING                 Article content (HTML); use '-' for stdin",
+    '  --thumb-media-id STRING          Thumb media ID',
+    '  --author STRING                  Article author',
+    '  --digest STRING                  Article digest',
+    '  --content-source-url STRING      Original article URL',
+    '  --show-cover-pic 0|1             Show cover pic (default: 0)',
+    '  --need-open-comment 0|1          Open comment (default: 0)',
+    '  --only-fans-can-comment 0|1      Only fans can comment (default: 0)'
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function printMaterialUpdateNewsHelp() {
+  const lines = [
+    'Usage:',
+    '  node-wxcli [root flags] material update-news MEDIA_ID --title TITLE --content CONTENT --thumb-media-id MEDIA_ID [flags]',
+    '',
+    'Flags:',
+    '  --index N                        Article index (default: 0)',
+    '  --title STRING                   Article title',
+    "  --content STRING                 Article content (HTML); use '-' for stdin",
+    '  --thumb-media-id STRING          Thumb media ID',
+    '  --author STRING                  Article author',
+    '  --digest STRING                  Article digest',
+    '  --content-source-url STRING      Original article URL',
+    '  --show-cover-pic 0|1             Show cover pic (default: 0)',
+    '  --need-open-comment 0|1          Open comment (default: 0)',
+    '  --only-fans-can-comment 0|1      Only fans can comment (default: 0)'
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
 }
@@ -228,6 +424,525 @@ function runConfig(argv, baseFlags) {
     default:
       usage(`unknown config subcommand: ${subcommand}`);
   }
+}
+
+async function runDraft(argv, baseFlags) {
+  const leading = consumeLeadingRootFlags(argv, baseFlags);
+  let commandArgs = leading.rest;
+  let flags = leading.flags;
+
+  if (commandArgs.length === 0 || isHelpToken(commandArgs[0])) {
+    printDraftHelp();
+    return;
+  }
+
+  const subcommand = commandArgs[0];
+  const parsed = consumeInlineRootFlags(commandArgs.slice(1), flags);
+  flags = parsed.flags;
+  commandArgs = parsed.rest;
+  validateOutputFlags(flags);
+
+  switch (subcommand) {
+    case 'add':
+      await runDraftAdd(commandArgs, flags);
+      return;
+    case 'get':
+      await runDraftGet(commandArgs, flags);
+      return;
+    case 'list':
+      await runDraftList(commandArgs, flags);
+      return;
+    case 'delete':
+      await runDraftDelete(commandArgs, flags);
+      return;
+    case 'help':
+      printDraftHelp();
+      return;
+    default:
+      usage(`unknown draft subcommand: ${subcommand}`);
+  }
+}
+
+async function runMaterial(argv, baseFlags) {
+  const leading = consumeLeadingRootFlags(argv, baseFlags);
+  let commandArgs = leading.rest;
+  let flags = leading.flags;
+
+  if (commandArgs.length === 0 || isHelpToken(commandArgs[0])) {
+    printMaterialHelp();
+    return;
+  }
+
+  const subcommand = commandArgs[0];
+  const parsed = consumeInlineRootFlags(commandArgs.slice(1), flags);
+  flags = parsed.flags;
+  commandArgs = parsed.rest;
+  validateOutputFlags(flags);
+
+  switch (subcommand) {
+    case 'get':
+      await runMaterialGet(commandArgs, flags);
+      return;
+    case 'list':
+      await runMaterialList(commandArgs, flags);
+      return;
+    case 'delete':
+      await runMaterialDelete(commandArgs, flags);
+      return;
+    case 'count':
+      await runMaterialCount(commandArgs, flags);
+      return;
+    case 'upload':
+      await runMaterialUpload(commandArgs, flags);
+      return;
+    case 'add-news':
+      await runMaterialAddNews(commandArgs, flags);
+      return;
+    case 'update-news':
+      await runMaterialUpdateNews(commandArgs, flags);
+      return;
+    case 'help':
+      printMaterialHelp();
+      return;
+    default:
+      usage(`unknown material subcommand: ${subcommand}`);
+  }
+}
+
+async function runDraftAdd(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printDraftAddHelp();
+    return;
+  }
+  const parsed = parseDraftAddFlags(argv);
+  if (!parsed.title || !parsed.content || !parsed.thumbMediaID) {
+    usage('draft add requires --title, --content, and --thumb-media-id');
+  }
+
+  let content = parsed.content;
+  if (content === '-') {
+    content = readStdinText();
+  }
+
+  const format = normalizeDraftFormat(parsed.format, content);
+  let rendered = content;
+  if (format === 'markdown') {
+    const normalized = preprocessMarkdownContent(content);
+    rendered = renderMarkdownToHTML(normalized);
+    if (parsed.cssPath) {
+      const cssText = readTextFile(parsed.cssPath, '--css-path');
+      rendered = inlineCSS(rendered, cssText);
+    }
+    rendered = stripTitleHeadingHTML(rendered, parsed.title);
+    rendered = finalizeMarkdownHTML(rendered);
+  } else if (parsed.cssPath) {
+    const cssText = readTextFile(parsed.cssPath, '--css-path');
+    rendered = inlineCSS(rendered, cssText);
+  }
+
+  const accessToken = await getValidAccessToken(flags);
+  const response = await draftPost(flags.baseURL, accessToken, '/cgi-bin/draft/add', {
+    articles: [
+      {
+        title: parsed.title,
+        author: parsed.author,
+        content: rendered,
+        need_open_comment: parsed.needOpenComment,
+        only_fans_can_comment: parsed.onlyFansCanComment,
+        thumb_media_id: parsed.thumbMediaID
+      }
+    ]
+  });
+
+  if (flags.json) {
+    writeJSON({ media_id: response.media_id || '' });
+    return;
+  }
+  writeOutputPair('media_id', response.media_id || '', flags);
+}
+
+async function runDraftGet(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printDraftGetHelp();
+    return;
+  }
+  const parsed = parseSinglePositional('draft get', argv);
+  const accessToken = await getValidAccessToken(flags);
+  const response = await draftPost(flags.baseURL, accessToken, '/cgi-bin/draft/get', {
+    media_id: parsed.value
+  });
+
+  if (flags.json) {
+    writeJSON(response);
+    return;
+  }
+
+  const items = Array.isArray(response.news_item) ? response.news_item : [];
+  for (const item of items) {
+    writeOutputPair('title', item && typeof item.title === 'string' ? item.title : '', flags);
+    writeOutputPair('author', item && typeof item.author === 'string' ? item.author : '', flags);
+  }
+}
+
+async function runDraftList(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printDraftListHelp();
+    return;
+  }
+  const parsed = parseDraftListFlags(argv);
+  if (parsed.count < 1 || parsed.count > 20) {
+    usage('count must be 1-20');
+  }
+
+  const accessToken = await getValidAccessToken(flags);
+  const response = await draftPost(flags.baseURL, accessToken, '/cgi-bin/draft/batchget', {
+    offset: parsed.offset,
+    count: parsed.count,
+    no_content: parsed.noContent
+  });
+
+  if (flags.json) {
+    writeJSON(response);
+    return;
+  }
+
+  writeOutputPair('total_count', normalizeNumber(response.total_count), flags);
+  writeOutputPair('item_count', normalizeNumber(response.item_count), flags);
+  const items = Array.isArray(response.item) ? response.item : [];
+  for (const item of items) {
+    writeOutputPair('media_id', item && typeof item.media_id === 'string' ? item.media_id : '', flags);
+  }
+}
+
+async function runDraftDelete(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printDraftDeleteHelp();
+    return;
+  }
+  const parsed = parseSinglePositional('draft delete', argv);
+  const accessToken = await getValidAccessToken(flags);
+  await draftPost(flags.baseURL, accessToken, '/cgi-bin/draft/delete', {
+    media_id: parsed.value
+  });
+
+  if (flags.json) {
+    writeJSON({ deleted: true });
+    return;
+  }
+  writeOutputPair('deleted', true, flags);
+}
+
+async function runMaterialGet(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printMaterialGetHelp();
+    return;
+  }
+  const parsed = parseMaterialGetFlags(argv);
+  const accessToken = await getValidAccessToken(flags);
+  const response = await materialPostRaw(flags.baseURL, accessToken, '/cgi-bin/material/get_material', {
+    media_id: parsed.mediaID
+  });
+
+  const contentType = response.contentType;
+  const filename = response.filename;
+  const body = response.data;
+
+  if (looksLikeJSON(body, contentType)) {
+    const payload = decodeAPIJSONBuffer(body);
+    if (flags.json) {
+      writeJSONRawBuffer(body);
+      return;
+    }
+
+    if (isRecord(payload) && Array.isArray(payload.news_item) && payload.news_item.length > 0) {
+      for (const item of payload.news_item) {
+        writeOutputPair('title', item && typeof item.title === 'string' ? item.title : '', flags);
+        writeOutputPair('author', item && typeof item.author === 'string' ? item.author : '', flags);
+        writeOutputPair('url', item && typeof item.url === 'string' ? item.url : '', flags);
+      }
+      return;
+    }
+
+    if (isRecord(payload) && typeof payload.down_url === 'string' && payload.down_url !== '') {
+      writeOutputPair('title', typeof payload.title === 'string' ? payload.title : '', flags);
+      writeOutputPair('description', typeof payload.description === 'string' ? payload.description : '', flags);
+      writeOutputPair('down_url', payload.down_url, flags);
+      return;
+    }
+
+    const trimmed = body.toString('utf8').trim();
+    writeOutputPair('json', trimmed, flags);
+    return;
+  }
+
+  if (!body || body.length === 0) {
+    throw new CliError(1, 'empty material response');
+  }
+  if (!parsed.output) {
+    throw new CliError(1, 'binary material returned; use --output to save');
+  }
+  if (parsed.output === '-') {
+    if (flags.json || flags.plain) {
+      usage('binary output is not compatible with --json/--plain');
+    }
+    process.stdout.write(body);
+    return;
+  }
+
+  const outputPath = resolveMaterialOutput(parsed.output, filename, parsed.mediaID);
+  try {
+    fs.writeFileSync(outputPath, body, { mode: 0o644 });
+  } catch (err) {
+    throw new CliError(1, `write ${outputPath}: ${err.message}`);
+  }
+
+  if (flags.json) {
+    writeJSON({
+      saved: true,
+      path: outputPath,
+      content_type: contentType,
+      size: body.length,
+      filename
+    });
+    return;
+  }
+
+  writeOutputPair('saved', true, flags);
+  writeOutputPair('path', outputPath, flags);
+  if (contentType) {
+    writeOutputPair('content_type', contentType, flags);
+  }
+  writeOutputPair('size', body.length, flags);
+  if (filename) {
+    writeOutputPair('filename', filename, flags);
+  }
+}
+
+async function runMaterialUpload(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printMaterialUploadHelp();
+    return;
+  }
+  const parsed = parseMaterialUploadFlags(argv);
+  if (!isValidUploadMaterialType(parsed.type)) {
+    usage('type must be image|voice|video|thumb');
+  }
+  if (parsed.type === 'video') {
+    if (!parsed.title.trim()) {
+      usage('title is required for video uploads');
+    }
+    if (!parsed.description.trim()) {
+      usage('description is required for video uploads');
+    }
+  }
+
+  const accessToken = await getValidAccessToken(flags);
+  const query = { type: parsed.type };
+  const extraFields = {};
+  if (parsed.type === 'video' && (parsed.title || parsed.description)) {
+    extraFields.description = JSON.stringify({
+      title: parsed.title,
+      introduction: parsed.description
+    });
+  }
+
+  const body = await materialPostMultipart(
+    flags.baseURL,
+    accessToken,
+    '/cgi-bin/material/add_material',
+    query,
+    parsed.file,
+    'media',
+    extraFields
+  );
+  const response = decodeAPIJSONBuffer(body);
+
+  if (flags.json) {
+    writeJSON(response);
+    return;
+  }
+
+  writeOutputPair('media_id', response.media_id || '', flags);
+  if (typeof response.url === 'string' && response.url !== '') {
+    writeOutputPair('url', response.url, flags);
+  }
+}
+
+async function runMaterialAddNews(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printMaterialAddNewsHelp();
+    return;
+  }
+  const parsed = parseMaterialAddNewsFlags(argv);
+  if (!parsed.title || !parsed.content || !parsed.thumbMediaID) {
+    usage('material add-news requires --title, --content, and --thumb-media-id');
+  }
+  let content = parsed.content;
+  if (content === '-') {
+    content = readStdinText();
+  }
+
+  const accessToken = await getValidAccessToken(flags);
+  const response = decodeAPIJSONBuffer(
+    await materialPostJSONBuffer(flags.baseURL, accessToken, '/cgi-bin/material/add_news', {
+      articles: [
+        {
+          title: parsed.title,
+          thumb_media_id: parsed.thumbMediaID,
+          author: parsed.author,
+          digest: parsed.digest,
+          show_cover_pic: parsed.showCoverPic,
+          content,
+          content_source_url: parsed.contentSourceURL,
+          need_open_comment: parsed.needOpenComment,
+          only_fans_can_comment: parsed.onlyFansCanComment
+        }
+      ]
+    })
+  );
+
+  if (flags.json) {
+    writeJSON({ media_id: response.media_id || '' });
+    return;
+  }
+  writeOutputPair('media_id', response.media_id || '', flags);
+}
+
+async function runMaterialUpdateNews(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printMaterialUpdateNewsHelp();
+    return;
+  }
+  const parsed = parseMaterialUpdateNewsFlags(argv);
+  if (!parsed.mediaID || !parsed.title || !parsed.content || !parsed.thumbMediaID) {
+    usage('material update-news requires MEDIA_ID, --title, --content, and --thumb-media-id');
+  }
+  if (parsed.index < 0) {
+    usage('index must be >= 0');
+  }
+  let content = parsed.content;
+  if (content === '-') {
+    content = readStdinText();
+  }
+
+  const accessToken = await getValidAccessToken(flags);
+  decodeAPIJSONBuffer(
+    await materialPostJSONBuffer(flags.baseURL, accessToken, '/cgi-bin/material/update_news', {
+      media_id: parsed.mediaID,
+      index: parsed.index,
+      articles: {
+        title: parsed.title,
+        thumb_media_id: parsed.thumbMediaID,
+        author: parsed.author,
+        digest: parsed.digest,
+        show_cover_pic: parsed.showCoverPic,
+        content,
+        content_source_url: parsed.contentSourceURL,
+        need_open_comment: parsed.needOpenComment,
+        only_fans_can_comment: parsed.onlyFansCanComment
+      }
+    })
+  );
+
+  if (flags.json) {
+    writeJSON({ updated: true });
+    return;
+  }
+  writeOutputPair('updated', true, flags);
+}
+
+async function runMaterialList(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printMaterialListHelp();
+    return;
+  }
+  const parsed = parseMaterialListFlags(argv);
+  if (parsed.count < 1 || parsed.count > 20) {
+    usage('count must be 1-20');
+  }
+  if (!isValidMaterialType(parsed.type)) {
+    usage('type must be news|image|video|voice');
+  }
+
+  const accessToken = await getValidAccessToken(flags);
+  const response = decodeAPIJSONBuffer(
+    await materialPostJSONBuffer(flags.baseURL, accessToken, '/cgi-bin/material/batchget_material', {
+      type: parsed.type,
+      offset: parsed.offset,
+      count: parsed.count
+    })
+  );
+
+  if (flags.json) {
+    writeJSON(response);
+    return;
+  }
+
+  writeOutputPair('total_count', normalizeNumber(response.total_count), flags);
+  writeOutputPair('item_count', normalizeNumber(response.item_count), flags);
+  const items = Array.isArray(response.item) ? response.item : [];
+  for (const item of items) {
+    writeOutputPair('media_id', item && typeof item.media_id === 'string' ? item.media_id : '', flags);
+    if (item && typeof item.name === 'string' && item.name !== '') {
+      writeOutputPair('name', item.name, flags);
+    }
+    if (item && typeof item.url === 'string' && item.url !== '') {
+      writeOutputPair('url', item.url, flags);
+    }
+    const newsItems = item && isRecord(item.content) && Array.isArray(item.content.news_item) ? item.content.news_item : [];
+    if (newsItems.length > 0) {
+      writeOutputPair('news_count', newsItems.length, flags);
+      for (let i = 0; i < newsItems.length; i += 1) {
+        const title = newsItems[i] && typeof newsItems[i].title === 'string' ? newsItems[i].title : '';
+        if (flags.plain) {
+          writeOutputPair(`news_title_${i}`, title, flags);
+        } else {
+          process.stdout.write(`news_title[${i}]\t${title}\n`);
+        }
+      }
+    }
+  }
+}
+
+async function runMaterialDelete(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printMaterialDeleteHelp();
+    return;
+  }
+  const parsed = parseSinglePositional('material delete', argv);
+  const accessToken = await getValidAccessToken(flags);
+  decodeAPIJSONBuffer(
+    await materialPostJSONBuffer(flags.baseURL, accessToken, '/cgi-bin/material/del_material', {
+      media_id: parsed.value
+    })
+  );
+
+  if (flags.json) {
+    writeJSON({ deleted: true });
+    return;
+  }
+  writeOutputPair('deleted', true, flags);
+}
+
+async function runMaterialCount(argv, flags) {
+  if (hasHelpToken(argv)) {
+    printMaterialCountHelp();
+    return;
+  }
+  if (argv.length > 0) {
+    usage('material count does not accept arguments');
+  }
+  const accessToken = await getValidAccessToken(flags);
+  const response = decodeAPIJSONBuffer(await materialGetJSONBuffer(flags.baseURL, accessToken, '/cgi-bin/material/get_materialcount'));
+
+  if (flags.json) {
+    writeJSON(response);
+    return;
+  }
+  writeOutputPair('voice_count', normalizeNumber(response.voice_count), flags);
+  writeOutputPair('video_count', normalizeNumber(response.video_count), flags);
+  writeOutputPair('image_count', normalizeNumber(response.image_count), flags);
+  writeOutputPair('news_count', normalizeNumber(response.news_count), flags);
 }
 
 function runAuthSet(argv, flags) {
@@ -474,6 +1189,1076 @@ function parseAuthLoginFlags(argv) {
     usage(`unexpected argument for auth login: ${token}`);
   }
   return parsed;
+}
+
+function parseDraftAddFlags(argv) {
+  const parsed = {
+    title: '',
+    content: '',
+    format: 'auto',
+    cssPath: '',
+    author: '',
+    needOpenComment: 1,
+    onlyFansCanComment: 0,
+    thumbMediaID: ''
+  };
+  for (let i = 0; i < argv.length; ) {
+    const token = argv[i];
+
+    const title = readOptionValueStrict(argv, i, '--title');
+    if (title) {
+      parsed.title = title.value;
+      i = title.nextIndex;
+      continue;
+    }
+
+    const content = readOptionValueStrict(argv, i, '--content');
+    if (content) {
+      parsed.content = content.value;
+      i = content.nextIndex;
+      continue;
+    }
+
+    const format = readOptionValueStrict(argv, i, '--format');
+    if (format) {
+      parsed.format = format.value;
+      i = format.nextIndex;
+      continue;
+    }
+
+    const cssPath = readOptionValueStrict(argv, i, '--css-path');
+    if (cssPath) {
+      parsed.cssPath = cssPath.value;
+      i = cssPath.nextIndex;
+      continue;
+    }
+
+    const author = readOptionValueStrict(argv, i, '--author');
+    if (author) {
+      parsed.author = author.value;
+      i = author.nextIndex;
+      continue;
+    }
+
+    const needOpenComment = readOptionValueStrict(argv, i, '--need-open-comment') || readOptionValueStrict(argv, i, '--need_open_comment');
+    if (needOpenComment) {
+      parsed.needOpenComment = parseIntFlagValue(needOpenComment.value, '--need-open-comment');
+      i = needOpenComment.nextIndex;
+      continue;
+    }
+
+    const onlyFansCanComment = readOptionValueStrict(argv, i, '--only-fans-can-comment') || readOptionValueStrict(argv, i, '--only_fans_can_comment');
+    if (onlyFansCanComment) {
+      parsed.onlyFansCanComment = parseIntFlagValue(onlyFansCanComment.value, '--only-fans-can-comment');
+      i = onlyFansCanComment.nextIndex;
+      continue;
+    }
+
+    const thumbMediaID = readOptionValueStrict(argv, i, '--thumb-media-id');
+    if (thumbMediaID) {
+      parsed.thumbMediaID = thumbMediaID.value;
+      i = thumbMediaID.nextIndex;
+      continue;
+    }
+
+    if (token.startsWith('-')) {
+      usage(`unknown flag for draft add: ${token}`);
+    }
+    usage(`unexpected argument for draft add: ${token}`);
+  }
+  return parsed;
+}
+
+function parseDraftListFlags(argv) {
+  const parsed = {
+    offset: 0,
+    count: 10,
+    noContent: 1
+  };
+
+  for (let i = 0; i < argv.length; ) {
+    const token = argv[i];
+    const offset = readOptionValueStrict(argv, i, '--offset');
+    if (offset) {
+      parsed.offset = parseIntFlagValue(offset.value, '--offset');
+      i = offset.nextIndex;
+      continue;
+    }
+    const count = readOptionValueStrict(argv, i, '--count');
+    if (count) {
+      parsed.count = parseIntFlagValue(count.value, '--count');
+      i = count.nextIndex;
+      continue;
+    }
+    const noContent = readOptionValueStrict(argv, i, '--no-content');
+    if (noContent) {
+      parsed.noContent = parseIntFlagValue(noContent.value, '--no-content');
+      i = noContent.nextIndex;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      usage(`unknown flag for draft list: ${token}`);
+    }
+    usage(`unexpected argument for draft list: ${token}`);
+  }
+
+  return parsed;
+}
+
+function parseMaterialGetFlags(argv) {
+  const parsed = {
+    mediaID: '',
+    output: ''
+  };
+  for (let i = 0; i < argv.length; ) {
+    const token = argv[i];
+    const output = readOptionValueStrict(argv, i, '--output');
+    if (output) {
+      parsed.output = output.value;
+      i = output.nextIndex;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      usage(`unknown flag for material get: ${token}`);
+    }
+    if (parsed.mediaID) {
+      usage(`unexpected argument for material get: ${token}`);
+    }
+    parsed.mediaID = token;
+    i += 1;
+  }
+  if (!parsed.mediaID) {
+    usage('material get requires MEDIA_ID');
+  }
+  return parsed;
+}
+
+function parseMaterialUploadFlags(argv) {
+  const parsed = {
+    type: 'image',
+    file: '',
+    title: '',
+    description: ''
+  };
+
+  for (let i = 0; i < argv.length; ) {
+    const token = argv[i];
+    const type = readOptionValueStrict(argv, i, '--type');
+    if (type) {
+      parsed.type = type.value;
+      i = type.nextIndex;
+      continue;
+    }
+    const file = readOptionValueStrict(argv, i, '--file');
+    if (file) {
+      parsed.file = file.value;
+      i = file.nextIndex;
+      continue;
+    }
+    const title = readOptionValueStrict(argv, i, '--title');
+    if (title) {
+      parsed.title = title.value;
+      i = title.nextIndex;
+      continue;
+    }
+    const description = readOptionValueStrict(argv, i, '--description');
+    if (description) {
+      parsed.description = description.value;
+      i = description.nextIndex;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      usage(`unknown flag for material upload: ${token}`);
+    }
+    usage(`unexpected argument for material upload: ${token}`);
+  }
+
+  if (!parsed.file) {
+    usage('material upload requires --file');
+  }
+
+  return parsed;
+}
+
+function parseMaterialAddNewsFlags(argv) {
+  const parsed = {
+    title: '',
+    content: '',
+    thumbMediaID: '',
+    author: '',
+    digest: '',
+    contentSourceURL: '',
+    showCoverPic: 0,
+    needOpenComment: 0,
+    onlyFansCanComment: 0
+  };
+
+  for (let i = 0; i < argv.length; ) {
+    const token = argv[i];
+
+    const title = readOptionValueStrict(argv, i, '--title');
+    if (title) {
+      parsed.title = title.value;
+      i = title.nextIndex;
+      continue;
+    }
+    const content = readOptionValueStrict(argv, i, '--content');
+    if (content) {
+      parsed.content = content.value;
+      i = content.nextIndex;
+      continue;
+    }
+    const thumbMediaID = readOptionValueStrict(argv, i, '--thumb-media-id');
+    if (thumbMediaID) {
+      parsed.thumbMediaID = thumbMediaID.value;
+      i = thumbMediaID.nextIndex;
+      continue;
+    }
+    const author = readOptionValueStrict(argv, i, '--author');
+    if (author) {
+      parsed.author = author.value;
+      i = author.nextIndex;
+      continue;
+    }
+    const digest = readOptionValueStrict(argv, i, '--digest');
+    if (digest) {
+      parsed.digest = digest.value;
+      i = digest.nextIndex;
+      continue;
+    }
+    const contentSourceURL = readOptionValueStrict(argv, i, '--content-source-url');
+    if (contentSourceURL) {
+      parsed.contentSourceURL = contentSourceURL.value;
+      i = contentSourceURL.nextIndex;
+      continue;
+    }
+    const showCoverPic = readOptionValueStrict(argv, i, '--show-cover-pic');
+    if (showCoverPic) {
+      parsed.showCoverPic = parseIntFlagValue(showCoverPic.value, '--show-cover-pic');
+      i = showCoverPic.nextIndex;
+      continue;
+    }
+    const needOpenComment = readOptionValueStrict(argv, i, '--need-open-comment');
+    if (needOpenComment) {
+      parsed.needOpenComment = parseIntFlagValue(needOpenComment.value, '--need-open-comment');
+      i = needOpenComment.nextIndex;
+      continue;
+    }
+    const onlyFansCanComment = readOptionValueStrict(argv, i, '--only-fans-can-comment');
+    if (onlyFansCanComment) {
+      parsed.onlyFansCanComment = parseIntFlagValue(onlyFansCanComment.value, '--only-fans-can-comment');
+      i = onlyFansCanComment.nextIndex;
+      continue;
+    }
+
+    if (token.startsWith('-')) {
+      usage(`unknown flag for material add-news: ${token}`);
+    }
+    usage(`unexpected argument for material add-news: ${token}`);
+  }
+
+  return parsed;
+}
+
+function parseMaterialUpdateNewsFlags(argv) {
+  const parsed = {
+    mediaID: '',
+    index: 0,
+    title: '',
+    content: '',
+    thumbMediaID: '',
+    author: '',
+    digest: '',
+    contentSourceURL: '',
+    showCoverPic: 0,
+    needOpenComment: 0,
+    onlyFansCanComment: 0
+  };
+
+  for (let i = 0; i < argv.length; ) {
+    const token = argv[i];
+
+    const index = readOptionValueStrict(argv, i, '--index');
+    if (index) {
+      parsed.index = parseIntFlagValue(index.value, '--index');
+      i = index.nextIndex;
+      continue;
+    }
+    const title = readOptionValueStrict(argv, i, '--title');
+    if (title) {
+      parsed.title = title.value;
+      i = title.nextIndex;
+      continue;
+    }
+    const content = readOptionValueStrict(argv, i, '--content');
+    if (content) {
+      parsed.content = content.value;
+      i = content.nextIndex;
+      continue;
+    }
+    const thumbMediaID = readOptionValueStrict(argv, i, '--thumb-media-id');
+    if (thumbMediaID) {
+      parsed.thumbMediaID = thumbMediaID.value;
+      i = thumbMediaID.nextIndex;
+      continue;
+    }
+    const author = readOptionValueStrict(argv, i, '--author');
+    if (author) {
+      parsed.author = author.value;
+      i = author.nextIndex;
+      continue;
+    }
+    const digest = readOptionValueStrict(argv, i, '--digest');
+    if (digest) {
+      parsed.digest = digest.value;
+      i = digest.nextIndex;
+      continue;
+    }
+    const contentSourceURL = readOptionValueStrict(argv, i, '--content-source-url');
+    if (contentSourceURL) {
+      parsed.contentSourceURL = contentSourceURL.value;
+      i = contentSourceURL.nextIndex;
+      continue;
+    }
+    const showCoverPic = readOptionValueStrict(argv, i, '--show-cover-pic');
+    if (showCoverPic) {
+      parsed.showCoverPic = parseIntFlagValue(showCoverPic.value, '--show-cover-pic');
+      i = showCoverPic.nextIndex;
+      continue;
+    }
+    const needOpenComment = readOptionValueStrict(argv, i, '--need-open-comment');
+    if (needOpenComment) {
+      parsed.needOpenComment = parseIntFlagValue(needOpenComment.value, '--need-open-comment');
+      i = needOpenComment.nextIndex;
+      continue;
+    }
+    const onlyFansCanComment = readOptionValueStrict(argv, i, '--only-fans-can-comment');
+    if (onlyFansCanComment) {
+      parsed.onlyFansCanComment = parseIntFlagValue(onlyFansCanComment.value, '--only-fans-can-comment');
+      i = onlyFansCanComment.nextIndex;
+      continue;
+    }
+
+    if (token.startsWith('-')) {
+      usage(`unknown flag for material update-news: ${token}`);
+    }
+    if (parsed.mediaID) {
+      usage(`unexpected argument for material update-news: ${token}`);
+    }
+    parsed.mediaID = token;
+    i += 1;
+  }
+
+  return parsed;
+}
+
+function parseMaterialListFlags(argv) {
+  const parsed = {
+    type: 'news',
+    offset: 0,
+    count: 10
+  };
+
+  for (let i = 0; i < argv.length; ) {
+    const token = argv[i];
+
+    const type = readOptionValueStrict(argv, i, '--type');
+    if (type) {
+      parsed.type = type.value;
+      i = type.nextIndex;
+      continue;
+    }
+    const offset = readOptionValueStrict(argv, i, '--offset');
+    if (offset) {
+      parsed.offset = parseIntFlagValue(offset.value, '--offset');
+      i = offset.nextIndex;
+      continue;
+    }
+    const count = readOptionValueStrict(argv, i, '--count');
+    if (count) {
+      parsed.count = parseIntFlagValue(count.value, '--count');
+      i = count.nextIndex;
+      continue;
+    }
+
+    if (token.startsWith('-')) {
+      usage(`unknown flag for material list: ${token}`);
+    }
+    usage(`unexpected argument for material list: ${token}`);
+  }
+
+  return parsed;
+}
+
+function parseSinglePositional(commandName, argv) {
+  let value = '';
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token.startsWith('-')) {
+      usage(`unknown flag for ${commandName}: ${token}`);
+    }
+    if (value) {
+      usage(`unexpected argument for ${commandName}: ${token}`);
+    }
+    value = token;
+  }
+  if (!value) {
+    usage(`${commandName} requires MEDIA_ID`);
+  }
+  return { value };
+}
+
+function parseIntFlagValue(raw, flagName) {
+  if (!/^-?\d+$/.test(raw)) {
+    usage(`${flagName} requires an integer value`);
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) {
+    usage(`${flagName} requires an integer value`);
+  }
+  return parsed;
+}
+
+function hasHelpToken(argv) {
+  if (argv.some((token) => token === '-h' || token === '--help')) {
+    return true;
+  }
+  return argv.length === 1 && argv[0] === 'help';
+}
+
+async function getValidAccessToken(flags) {
+  const cfg = readNodeConfig();
+  const appID = cfg.app_id || '';
+  if (!appID) {
+    throw new CliError(1, 'appid not configured');
+  }
+
+  const secrets = readNodeSecrets();
+  const currentToken = appID ? secrets.access_tokens[appID] : null;
+  if (currentToken && typeof currentToken.token === 'string' && currentToken.token) {
+    const expiryMs = Date.parse(currentToken.expires_at || '');
+    if (Number.isFinite(expiryMs) && expiryMs > Date.now() + TOKEN_REFRESH_SKEW_MS) {
+      return currentToken.token;
+    }
+  }
+
+  const appSecret = appID ? secrets.app_secrets[appID] : '';
+  if (!appSecret) {
+    throw new CliError(1, 'Secret not found in config. Run: node-wxcli auth set --appid <id> --appsecret <secret>');
+  }
+
+  const token = await refreshAccessToken(appID, appSecret, flags);
+  return token;
+}
+
+async function refreshAccessToken(appID, appSecret, flags) {
+  const tokenURL = tokenURLForBase(flags.baseURL);
+  const urlObj = new URL(tokenURL);
+  urlObj.searchParams.set('grant_type', 'client_credential');
+  urlObj.searchParams.set('appid', appID);
+  urlObj.searchParams.set('secret', appSecret);
+
+  const raw = await requestWithRetry(() => ({
+    url: urlObj.toString(),
+    init: {
+      method: 'GET'
+    }
+  }));
+  const payload = decodeAPIJSONBuffer(raw.data);
+
+  const accessToken = typeof payload.access_token === 'string' ? payload.access_token : '';
+  const expiresIn = Number(payload.expires_in);
+  if (!accessToken || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+    throw new CliError(1, 'token response missing access_token');
+  }
+
+  const secrets = readNodeSecrets();
+  secrets.access_tokens[appID] = {
+    token: accessToken,
+    expires_at: new Date(Date.now() + expiresIn * 1000).toISOString()
+  };
+  writeNodeSecrets(secrets);
+  return accessToken;
+}
+
+function tokenURLForBase(baseURL) {
+  if (!baseURL || !baseURL.trim()) {
+    return `${DEFAULT_API_BASE_URL}${TOKEN_ENDPOINT_PATH}`;
+  }
+  return buildAPIURL(baseURL, TOKEN_ENDPOINT_PATH);
+}
+
+async function draftPost(baseURL, accessToken, apiPath, payload) {
+  return decodeAPIJSONBuffer(await materialPostJSONBuffer(baseURL, accessToken, apiPath, payload));
+}
+
+async function materialPostJSONBuffer(baseURL, accessToken, apiPath, payload) {
+  const endpoint = buildAPIURL(baseURL, apiPath, { access_token: accessToken });
+  const body = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
+  const raw = await requestWithRetry(() => ({
+    url: endpoint,
+    init: {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8'
+      },
+      body
+    }
+  }));
+  return raw.data;
+}
+
+async function materialPostRaw(baseURL, accessToken, apiPath, payload) {
+  const endpoint = buildAPIURL(baseURL, apiPath, { access_token: accessToken });
+  const body = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
+  const raw = await requestWithRetry(() => ({
+    url: endpoint,
+    init: {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8'
+      },
+      body
+    }
+  }));
+  return {
+    data: raw.data,
+    contentType: raw.contentType,
+    filename: raw.filename
+  };
+}
+
+async function materialGetJSONBuffer(baseURL, accessToken, apiPath) {
+  const endpoint = buildAPIURL(baseURL, apiPath, { access_token: accessToken });
+  const raw = await requestWithRetry(() => ({
+    url: endpoint,
+    init: { method: 'GET' }
+  }));
+  return raw.data;
+}
+
+async function materialPostMultipart(baseURL, accessToken, apiPath, query, filePath, fileField, fields) {
+  if (!filePath) {
+    throw new CliError(1, 'missing file');
+  }
+  let fileData;
+  try {
+    fileData = fs.readFileSync(filePath);
+  } catch (err) {
+    throw new CliError(1, err.message);
+  }
+  const endpoint = buildAPIURL(baseURL, apiPath, {
+    access_token: accessToken,
+    ...query
+  });
+  const fileName = path.basename(filePath);
+
+  const raw = await requestWithRetry(() => {
+    const form = new FormData();
+    for (const [key, value] of Object.entries(fields || {})) {
+      form.append(key, value);
+    }
+    form.append(fileField, new Blob([fileData]), fileName);
+    return {
+      url: endpoint,
+      init: {
+        method: 'POST',
+        body: form
+      }
+    };
+  });
+  return raw.data;
+}
+
+async function requestWithRetry(buildRequest) {
+  let retries429 = 0;
+  let retries5xx = 0;
+
+  while (true) {
+    const request = buildRequest();
+    let response;
+    try {
+      response = await fetch(request.url, request.init);
+    } catch (err) {
+      const causeMessage = err && err.cause && err.cause.message ? `: ${err.cause.message}` : '';
+      throw new CliError(1, `${err.message}${causeMessage}`);
+    }
+
+    let data;
+    try {
+      data = Buffer.from(await response.arrayBuffer());
+    } catch (err) {
+      throw new CliError(1, `read response: ${err.message}`);
+    }
+
+    if (response.status < 400) {
+      return {
+        status: response.status,
+        data,
+        contentType: response.headers.get('content-type') || '',
+        filename: filenameFromContentDisposition(response.headers.get('content-disposition') || '')
+      };
+    }
+
+    if (response.status === 429 && retries429 < MAX_RETRIES_429) {
+      const delay = calculateBackoffDelay(retries429, response.headers.get('retry-after'));
+      retries429 += 1;
+      await sleep(delay);
+      continue;
+    }
+    if (response.status >= 500 && retries5xx < MAX_RETRIES_5XX) {
+      retries5xx += 1;
+      await sleep(RETRY_BASE_DELAY_MS);
+      continue;
+    }
+
+    return {
+      status: response.status,
+      data,
+      contentType: response.headers.get('content-type') || '',
+      filename: filenameFromContentDisposition(response.headers.get('content-disposition') || '')
+    };
+  }
+}
+
+function calculateBackoffDelay(attempt, retryAfter) {
+  const parsedRetryAfter = parseRetryAfter(retryAfter);
+  if (parsedRetryAfter >= 0) {
+    return parsedRetryAfter;
+  }
+  const base = RETRY_BASE_DELAY_MS * (2 ** attempt);
+  if (base <= 0) {
+    return 0;
+  }
+  const jitterRange = Math.floor(base / 2);
+  if (jitterRange <= 0) {
+    return base;
+  }
+  return base + Math.floor(Math.random() * jitterRange);
+}
+
+function parseRetryAfter(value) {
+  if (!value) {
+    return -1;
+  }
+  if (/^\d+$/.test(value.trim())) {
+    return Math.max(0, Number.parseInt(value.trim(), 10) * 1000);
+  }
+  const dateValue = Date.parse(value);
+  if (!Number.isFinite(dateValue)) {
+    return -1;
+  }
+  return Math.max(0, dateValue - Date.now());
+}
+
+function sleep(ms) {
+  if (!ms || ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function decodeAPIJSONBuffer(data) {
+  const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data || '');
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch (err) {
+    throw new CliError(1, err.message);
+  }
+  if (isRecord(payload)) {
+    const code = Number(payload.errcode);
+    if (Number.isFinite(code) && code !== 0) {
+      const message = typeof payload.errmsg === 'string' ? payload.errmsg : '';
+      throw new CliError(1, `API error (${code}): ${message}`);
+    }
+  }
+  return payload;
+}
+
+function writeJSONRawBuffer(data) {
+  const text = Buffer.isBuffer(data) ? data.toString('utf8').trim() : String(data || '').trim();
+  if (!text) {
+    return;
+  }
+  process.stdout.write(text);
+  if (!text.endsWith('\n')) {
+    process.stdout.write('\n');
+  }
+}
+
+function normalizeNumber(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    return 0;
+  }
+  return n;
+}
+
+function writeOutputPair(key, value, flags) {
+  const text = typeof value === 'string' ? value : String(value);
+  if (flags.plain) {
+    process.stdout.write(`${key}=${text}\n`);
+    return;
+  }
+  process.stdout.write(`${key}\t${text}\n`);
+}
+
+function buildAPIURL(baseURL, apiPath, query) {
+  const normalizedBase = normalizeBaseURL(baseURL || DEFAULT_API_BASE_URL);
+  const target = new URL(normalizedBase);
+  const pathname = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+  target.pathname = pathname;
+  target.search = '';
+  if (query && isRecord(query)) {
+    for (const [key, value] of Object.entries(query)) {
+      if (value === undefined || value === null) {
+        continue;
+      }
+      target.searchParams.set(key, String(value));
+    }
+  }
+  return target.toString();
+}
+
+function normalizeBaseURL(baseURL) {
+  const value = String(baseURL || '').trim();
+  if (!value) {
+    return DEFAULT_API_BASE_URL;
+  }
+  if (value.startsWith('http://') || value.startsWith('https://')) {
+    return value;
+  }
+  return `https://${value}`;
+}
+
+function looksLikeJSON(data, contentType) {
+  const type = String(contentType || '').toLowerCase();
+  if (type.includes('application/json') || type.includes('text/plain')) {
+    return true;
+  }
+  if (!Buffer.isBuffer(data)) {
+    return false;
+  }
+  for (const byte of data) {
+    if (byte === 32 || byte === 10 || byte === 13 || byte === 9) {
+      continue;
+    }
+    if (byte === 123 || byte === 91) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function filenameFromContentDisposition(disposition) {
+  if (!disposition) {
+    return '';
+  }
+  const starMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (starMatch && starMatch[1]) {
+    try {
+      return path.basename(decodeURIComponent(starMatch[1]));
+    } catch {
+      return path.basename(starMatch[1]);
+    }
+  }
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  if (!match || !match[1]) {
+    return '';
+  }
+  return path.basename(match[1]);
+}
+
+function resolveMaterialOutput(output, filename, mediaID) {
+  try {
+    const info = fs.statSync(output);
+    if (info.isDirectory()) {
+      return path.join(output, filename || mediaID);
+    }
+    return output;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return output;
+    }
+    throw new CliError(1, err.message);
+  }
+}
+
+function isValidMaterialType(value) {
+  return value === 'news' || value === 'image' || value === 'video' || value === 'voice';
+}
+
+function isValidUploadMaterialType(value) {
+  return value === 'image' || value === 'voice' || value === 'video' || value === 'thumb';
+}
+
+function readStdinText() {
+  try {
+    return fs.readFileSync(0, 'utf8');
+  } catch (err) {
+    throw new CliError(1, `read stdin: ${err.message}`);
+  }
+}
+
+function readTextFile(filePath, flagName) {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    throw new CliError(1, `${flagName} read ${filePath}: ${err.message}`);
+  }
+}
+
+function normalizeDraftFormat(format, content) {
+  let value = typeof format === 'string' ? format.trim().toLowerCase() : '';
+  if (!value) {
+    value = 'auto';
+  }
+  if (value === 'auto') {
+    return detectDraftFormat(content);
+  }
+  if (value === 'html' || value === 'markdown') {
+    return value;
+  }
+  usage('format must be html|markdown|auto');
+}
+
+function detectDraftFormat(content) {
+  const trimmed = typeof content === 'string' ? content.trim() : '';
+  if (!trimmed) {
+    return 'html';
+  }
+  if (trimmed.startsWith('<') && trimmed.includes('>')) {
+    return 'html';
+  }
+  if (
+    trimmed.includes('\n#') ||
+    trimmed.includes('\n- ') ||
+    trimmed.includes('\n* ') ||
+    trimmed.includes('\n1. ') ||
+    trimmed.includes('```') ||
+    trimmed.includes('](')
+  ) {
+    return 'markdown';
+  }
+  return 'html';
+}
+
+function preprocessMarkdownContent(input) {
+  let out = stripMarkdownFrontMatter(input);
+  out = stripLeadingMarkdownByline(out);
+  out = stripLeadingMarkdownH1(out);
+  return out;
+}
+
+function stripMarkdownFrontMatter(input) {
+  if (!input || !input.trim()) {
+    return input;
+  }
+  const normalized = String(input).replace(/^\uFEFF/, '');
+  const lines = normalized.split('\n');
+  if (lines.length === 0 || lines[0].trim() !== '---') {
+    return input;
+  }
+  let end = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (lines[i].trim() === '---') {
+      end = i;
+      break;
+    }
+  }
+  if (end === -1) {
+    return input;
+  }
+  const rest = lines.slice(end + 1).join('\n');
+  return rest.startsWith('\n') ? rest.slice(1) : rest;
+}
+
+function stripLeadingMarkdownByline(input) {
+  if (!input || !input.trim()) {
+    return input;
+  }
+  const lines = String(input).split('\n');
+  let idx = 0;
+  while (idx < lines.length && !lines[idx].trim()) {
+    idx += 1;
+  }
+  if (idx >= lines.length) {
+    return input;
+  }
+  if (!/^\*?\s*作者[:：].+\*?\s*$/.test(lines[idx].trim())) {
+    return input;
+  }
+  lines.splice(idx, 1);
+  while (idx < lines.length && !lines[idx].trim()) {
+    lines.splice(idx, 1);
+  }
+  return lines.join('\n');
+}
+
+function stripLeadingMarkdownH1(input) {
+  if (!input || !input.trim()) {
+    return input;
+  }
+  const lines = String(input).split('\n');
+  let idx = 0;
+  while (idx < lines.length && !lines[idx].trim()) {
+    idx += 1;
+  }
+  if (idx >= lines.length) {
+    return input;
+  }
+  if (!/^#\s+.+$/.test(lines[idx].trim())) {
+    return input;
+  }
+  lines.splice(idx, 1);
+  while (idx < lines.length && !lines[idx].trim()) {
+    lines.splice(idx, 1);
+  }
+  return lines.join('\n');
+}
+
+function renderMarkdownToHTML(input) {
+  const lines = String(input || '').replace(/\r\n/g, '\n').split('\n');
+  const output = [];
+  let inCodeBlock = false;
+  let listMode = '';
+
+  const closeList = () => {
+    if (listMode === 'ul') {
+      output.push('</ul>');
+      listMode = '';
+    } else if (listMode === 'ol') {
+      output.push('</ol>');
+      listMode = '';
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      closeList();
+      if (!inCodeBlock) {
+        output.push('<pre><code>');
+        inCodeBlock = true;
+      } else {
+        output.push('</code></pre>');
+        inCodeBlock = false;
+      }
+      continue;
+    }
+    if (inCodeBlock) {
+      output.push(`${escapeHTML(line)}\n`);
+      continue;
+    }
+    if (trimmed === '') {
+      closeList();
+      continue;
+    }
+
+    const heading = trimmed.match(/^(#{1,6})\s+(.+)$/);
+    if (heading) {
+      closeList();
+      const level = heading[1].length;
+      output.push(`<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`);
+      continue;
+    }
+
+    const unordered = trimmed.match(/^[-*]\s+(.+)$/);
+    if (unordered) {
+      if (listMode !== 'ul') {
+        closeList();
+        output.push('<ul>');
+        listMode = 'ul';
+      }
+      output.push(`<li>${renderInlineMarkdown(unordered[1])}</li>`);
+      continue;
+    }
+
+    const ordered = trimmed.match(/^\d+\.\s+(.+)$/);
+    if (ordered) {
+      if (listMode !== 'ol') {
+        closeList();
+        output.push('<ol>');
+        listMode = 'ol';
+      }
+      output.push(`<li>${renderInlineMarkdown(ordered[1])}</li>`);
+      continue;
+    }
+
+    closeList();
+    output.push(`<p>${renderInlineMarkdown(trimmed)}</p>`);
+  }
+
+  if (inCodeBlock) {
+    output.push('</code></pre>');
+  }
+  closeList();
+  return output.join('\n').trim();
+}
+
+function renderInlineMarkdown(text) {
+  let out = escapeHTML(text);
+  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2">$1</a>');
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  return out;
+}
+
+function inlineCSS(html, css) {
+  if (!css || !css.trim()) {
+    return html;
+  }
+  return `<style>${css}</style>${html}`.trim();
+}
+
+function stripTitleHeadingHTML(html, title) {
+  if (!html || !title || !title.trim()) {
+    return html;
+  }
+  const target = title.trim().toLowerCase();
+  let removed = false;
+  return html.replace(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi, (match) => {
+    if (removed) {
+      return match;
+    }
+    const text = stripTags(match).trim().toLowerCase();
+    if (text === target) {
+      removed = true;
+      return '';
+    }
+    return match;
+  });
+}
+
+function finalizeMarkdownHTML(html) {
+  if (!html) {
+    return '';
+  }
+  let out = String(html);
+  out = out.replace(/\n+/g, '');
+  out = out
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+  return out.trim();
+}
+
+function stripTags(html) {
+  return String(html || '').replace(/<[^>]+>/g, '');
+}
+
+function escapeHTML(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function ensureSingleBackend(current, next) {
